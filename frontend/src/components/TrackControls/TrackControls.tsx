@@ -66,7 +66,7 @@ const TrackControls: React.FC<TrackControlsProps> = ({ track, onWaveformMouseDow
   };
 
   return (
-    <div className="border-b border-white/5 relative flex items-center h-[70px] md:h-[80px]">
+    <div className="relative flex items-center h-[70px] md:h-[80px] after:absolute after:inset-x-0 after:bottom-0 after:h-px after:bg-white/20 after:z-10 after:pointer-events-none">
       <div className="track-left-section w-[120px] md:w-[200px] h-full p-2 md:p-4 bg-black/30 border-r border-white/5 flex flex-col justify-center">
         <span className="text-[1.5rem] md:text-[1.6rem] font-medium truncate block">{track.name}</span>
         <div className="flex items-center gap-2 md:gap-3 mt-2 md:mt-3">
