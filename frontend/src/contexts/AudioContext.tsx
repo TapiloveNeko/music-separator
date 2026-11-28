@@ -59,6 +59,9 @@ export const MAX_PLAYBACK_RATE = 2;
 // ズーム倍率の範囲（連続した値で、滑らかに変えられる）
 export const MIN_ZOOM = 1;
 export const MAX_ZOOM = 64;   // 2026-11-28 ユーザー「もっとズームできない？」で 16 倍から上げた
+// 縦棒が表示範囲の端から、表示幅のこの割合までなら外にはみ出していても「表示範囲の中」とみなす。
+// 端にぴったり置いた再生位置が、音声の再生位置の丸めでわずかに外へずれても、表示範囲を動かしたり縦棒を隠したりしないため
+export const PLAYHEAD_EDGE_TOLERANCE = 0.01;
 
 // 波形の細かさ（曲全体を何点で表すか）。ズームしても粗くならないよう多めにとる。
 // 最高倍率を 4 倍（16→64 倍）にしたので、点の数も 4 倍にして、一番ズームしたときの粗さを前と同じにした。前に保存した曲は、開いたときに裏で作り直す
@@ -833,8 +836,13 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const justPassedRightEdge = state.isPlaying && playhead > viewEnd && playhead - viewEnd < viewWidth * 0.25;
     if (justPassedRightEdge) {
       dispatch({ type: 'SET_VIEW_START', payload: playhead - viewWidth });
-    } else if (playhead < state.viewStart || playhead > viewEnd) {
-      dispatch({ type: 'SET_VIEW_START', payload: playhead - 0.5 * viewWidth });
+    } else {
+      // 端からのごくわずかなはみ出しは無視する（ズーム中に縦棒を左端までドラッグして離したとき、
+      // 再生位置の丸めで左端よりわずかに外になり、表示範囲の外へ飛んだとみなして縦棒を真ん中へ動かしてしまっていた）
+      const tolerance = viewWidth * PLAYHEAD_EDGE_TOLERANCE;
+      if (playhead < state.viewStart - tolerance || playhead > viewEnd + tolerance) {
+        dispatch({ type: 'SET_VIEW_START', payload: playhead - 0.5 * viewWidth });
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.currentTime]);

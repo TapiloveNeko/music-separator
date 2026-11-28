@@ -1,5 +1,5 @@
 import React from 'react';
-import { AudioProvider, useAudio } from './contexts/AudioContext';
+import { AudioProvider, useAudio, PLAYHEAD_EDGE_TOLERANCE } from './contexts/AudioContext';
 import FileUpload from './components/FileUpload';
 import ProcessingStatus from './components/ProcessingStatus';
 import TrackControls from './components/TrackControls';
@@ -168,9 +168,11 @@ const AppContent: React.FC = () => {
   // ズーム中は、曲全体の中の位置を表示範囲の中の位置に直して縦棒を置く。表示範囲の外なら縦棒は隠す
   const playheadViewRatio = (playheadProgress - viewStart) * zoom;
   // 再生中は縦棒を右端ちょうどに置いて流すので、計算の誤差で端からわずかにはみ出しても隠さない
-  const isPlayheadVisible = playheadViewRatio >= -1e-6 && playheadViewRatio <= 1 + 1e-6;
+  // 端からのごくわずかなはみ出し（再生位置の丸めなど）は隠さず、端に置く
+  const isPlayheadVisible =
+    playheadViewRatio >= -PLAYHEAD_EDGE_TOLERANCE && playheadViewRatio <= 1 + PLAYHEAD_EDGE_TOLERANCE;
   const playheadLeftPx = containerWidth > 0
-    ? leftSectionWidth + playheadViewRatio * (containerWidth - leftSectionWidth)
+    ? leftSectionWidth + Math.max(0, Math.min(1, playheadViewRatio)) * (containerWidth - leftSectionWidth)
     : leftSectionWidth;
 
   // 波形の上でのホイール操作。
