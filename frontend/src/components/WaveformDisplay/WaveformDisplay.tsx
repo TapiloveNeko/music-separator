@@ -9,8 +9,8 @@ interface WaveformDisplayProps {
 const WaveformDisplay: React.FC<WaveformDisplayProps> = ({ track }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
-  const { state, seekTo, setDragPosition, setIsDragging } = useAudio();
-  const { duration, dragPosition, isDragging } = state;
+  const { state } = useAudio();
+  const { duration, dragPosition, isDragging, zoom, viewStart } = state;
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -28,36 +28,31 @@ const WaveformDisplay: React.FC<WaveformDisplayProps> = ({ track }) => {
 
     const centerY = height / 2;
     const amplitude = height * 2.5;
-    const barWidth = width / track.waveform.length;
+    const samples = track.waveform.length;
+    // ズーム中は、曲全体のうち表示範囲（viewStart 〜 viewStart + 1/zoom）の部分だけを横に引き延ばして描く
+    const toX = (index: number) => (index / samples - viewStart) * zoom * width;
+    const firstIndex = Math.max(0, Math.floor(viewStart * samples) - 1);
+    const lastIndex = Math.min(samples - 1, Math.ceil((viewStart + 1 / zoom) * samples) + 1);
+    const getAmplitude = (index: number) => track.waveform[index] * amplitude * (track.volume / 100) / 2;
 
     ctx.fillStyle = track.color;
 
     ctx.beginPath();
-    
-    const firstX = 0;
-    const firstWaveAmplitude = track.waveform[0] * amplitude * (track.volume / 100) / 2;
-    const firstY = centerY - firstWaveAmplitude;
-    ctx.moveTo(firstX, firstY);
+    ctx.moveTo(toX(firstIndex), centerY - getAmplitude(firstIndex));
 
-    for (let i = 1; i < track.waveform.length; i++) {
-      const x = i * barWidth;
-      const waveAmplitude = track.waveform[i] * amplitude * (track.volume / 100) / 2;
-      const y = centerY - waveAmplitude;
-      ctx.lineTo(x, y);
+    for (let i = firstIndex + 1; i <= lastIndex; i++) {
+      ctx.lineTo(toX(i), centerY - getAmplitude(i));
     }
 
-    for (let i = track.waveform.length - 1; i >= 0; i--) {
-      const x = i * barWidth;
-      const waveAmplitude = track.waveform[i] * amplitude * (track.volume / 100) / 2;
-      const y = centerY + waveAmplitude;
-      ctx.lineTo(x, y);
+    for (let i = lastIndex; i >= firstIndex; i--) {
+      ctx.lineTo(toX(i), centerY + getAmplitude(i));
     }
 
     ctx.closePath();
     ctx.fill();
 
-    if (isDragging && dragPosition !== null) {
-      const dragX = (dragPosition / duration) * width;
+    if (isDragging && dragPosition !== null && duration > 0) {
+      const dragX = (dragPosition / duration - viewStart) * zoom * width;
       ctx.strokeStyle = 'rgba(255, 255, 255, 0.4)';
       ctx.lineWidth = 1;
       ctx.beginPath();
@@ -65,51 +60,13 @@ const WaveformDisplay: React.FC<WaveformDisplayProps> = ({ track }) => {
       ctx.lineTo(dragX, height);
       ctx.stroke();
     }
-  }, [track.waveform, track.color, track.volume, duration, dragPosition, isDragging]);
+  }, [track.waveform, track.color, track.volume, duration, dragPosition, isDragging, zoom, viewStart]);
 
-  const getClientX = (event: MouseEvent | TouchEvent): number => {
-    if ('touches' in event && event.touches[0]) return event.touches[0].clientX;
-    if ('changedTouches' in event && (event as TouchEvent).changedTouches[0]) return (event as TouchEvent).changedTouches[0].clientX;
-    return (event as MouseEvent).clientX;
-  };
-
-  const handleStart = (clientX: number) => {
-    const canvas = canvasRef.current;
-    if (!canvas || duration === 0) return;
-    const rect = canvas.getBoundingClientRect();
-    const x = Math.max(0, Math.min(clientX - rect.left, rect.width));
-    const initialTime = (x / rect.width) * duration;
-    setDragPosition(initialTime);
-    setIsDragging(true);
-
-    const handleMove = (moveEvent: MouseEvent | TouchEvent) => {
-      const x = Math.max(0, Math.min(getClientX(moveEvent) - rect.left, rect.width));
-      setDragPosition((x / rect.width) * duration);
-    };
-
-    const handleUp = (upEvent: MouseEvent | TouchEvent) => {
-      document.removeEventListener('mousemove', handleMove);
-      document.removeEventListener('mouseup', handleUp);
-      document.removeEventListener('touchmove', handleMove);
-      document.removeEventListener('touchend', handleUp);
-      const x = Math.max(0, Math.min(getClientX(upEvent) - rect.left, rect.width));
-      seekTo((x / rect.width) * duration);
-      setIsDragging(false);
-      setDragPosition(null);
-    };
-
-    document.addEventListener('mousemove', handleMove);
-    document.addEventListener('mouseup', handleUp);
-    document.addEventListener('touchmove', handleMove, { passive: false });
-    document.addEventListener('touchend', handleUp);
-  };
-
+  // 押してのドラッグ（再生位置の移動・端での表示範囲の移動）は App が扱う（トラックの枠の onMouseDown）。ここは描くだけ
   return (
     <div ref={containerRef} className="w-full h-full relative">
       <canvas 
         ref={canvasRef} 
-        onMouseDown={(e) => handleStart(e.clientX)}
-        onTouchStart={(e) => handleStart(e.touches[0].clientX)}
         className="w-full h-full block cursor-pointer"
       />
     </div>

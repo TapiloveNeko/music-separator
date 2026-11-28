@@ -43,7 +43,29 @@ interface AudioContextType {
   removeSong: (songId: string) => Promise<void>;
   setDragPosition: (position: number | null) => void;
   setIsDragging: (isDragging: boolean) => void;
+  setPlaybackRate: (rate: number) => void;
+  // anchorRatio: 波形エリアの左端を 0、右端を 1 としたときの、ズームの中心にする位置（ピンチした指の位置など）。
+  // 省略時は、縦棒が見えていれば縦棒を、見えていなければ表示範囲の真ん中を中心にする
+  setZoom: (zoom: number, anchorRatio?: number) => void;
+  setViewStart: (viewStart: number) => void;
+  // 表示範囲を、表示幅に対する割合（1 = 表示幅ぶん）だけ左右に動かす
+  panView: (deltaRatio: number) => void;
 }
+
+// 再生速度のボタンで選べる速度と、スライダーの範囲
+export const PLAYBACK_RATES = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+export const MIN_PLAYBACK_RATE = 0.25;
+export const MAX_PLAYBACK_RATE = 2;
+// ズーム倍率の範囲（連続した値で、滑らかに変えられる）
+export const MIN_ZOOM = 1;
+export const MAX_ZOOM = 64;   // 2026-11-28 ユーザー「もっとズームできない？」で 16 倍から上げた
+
+// 波形の細かさ（曲全体を何点で表すか）。ズームしても粗くならないよう多めにとる。
+// 最高倍率を 4 倍（16→64 倍）にしたので、点の数も 4 倍にして、一番ズームしたときの粗さを前と同じにした。前に保存した曲は、開いたときに裏で作り直す
+const WAVEFORM_SAMPLES = 16000;
+
+// 表示範囲の左端を、曲の外にはみ出さない範囲に収める
+const clampViewStart = (viewStart: number, zoom: number) => Math.max(0, Math.min(1 - 1 / zoom, viewStart));
 
 const AudioContext = createContext<AudioContextType | undefined>(undefined);
 
@@ -80,6 +102,9 @@ const initialState: AppState = {
   duration: 0,
   dragPosition: null,
   isDragging: false,
+  playbackRate: 1,
+  zoom: 1,
+  viewStart: 0,
 };
 
 type AudioAction =
@@ -98,6 +123,10 @@ type AudioAction =
   | { type: 'SET_NOTICE'; payload: Notice | null }
   | { type: 'SET_CURRENT_SONG_ID'; payload: string | null }
   | { type: 'SET_RESTORING'; payload: boolean }
+  | { type: 'SET_PLAYBACK_RATE'; payload: number }
+  | { type: 'SET_ZOOM'; payload: { zoom: number; anchorRatio?: number } }
+  | { type: 'SET_VIEW_START'; payload: number }
+  | { type: 'PAN_VIEW'; payload: number }
   | { type: 'RESET' };
 
 const audioReducer = (state: AppState, action: AudioAction): AppState => {
@@ -127,6 +156,25 @@ const audioReducer = (state: AppState, action: AudioAction): AppState => {
       return { ...state, duration: action.payload };
     case 'SET_DRAG_POSITION':
       return { ...state, dragPosition: action.payload };
+    case 'SET_PLAYBACK_RATE':
+      return { ...state, playbackRate: action.payload };
+    case 'SET_ZOOM': {
+      // 中心にする位置（anchor）が、ズームの前後で画面上の同じ場所に留まるように表示範囲を動かす。
+      // こうすると、スライダーやピンチで少しずつ倍率を変えても、表示が飛ばずに滑らかに拡大・縮小する
+      const zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, action.payload.zoom));
+      let anchorRatio = action.payload.anchorRatio;
+      if (anchorRatio === undefined) {
+        const playhead = state.duration > 0 ? state.currentTime / state.duration : 0;
+        const playheadRatio = (playhead - state.viewStart) * state.zoom;
+        anchorRatio = playheadRatio >= 0 && playheadRatio <= 1 ? playheadRatio : 0.5;
+      }
+      const anchor = state.viewStart + anchorRatio / state.zoom;
+      return { ...state, zoom, viewStart: clampViewStart(anchor - anchorRatio / zoom, zoom) };
+    }
+    case 'SET_VIEW_START':
+      return { ...state, viewStart: clampViewStart(action.payload, state.zoom) };
+    case 'PAN_VIEW':
+      return { ...state, viewStart: clampViewStart(state.viewStart + action.payload / state.zoom, state.zoom) };
     case 'SET_IS_DRAGGING':
       return { ...state, isDragging: action.payload };
     case 'SET_SONGS':
@@ -148,6 +196,7 @@ const audioReducer = (state: AppState, action: AudioAction): AppState => {
         processingStatus: state.processingStatus,
         // 選んだファイルの表示は、分離中・失敗時のアップロード画面でだけ使う
         currentFile: state.processingStatus.status === 'idle' ? null : state.currentFile,
+        playbackRate: state.playbackRate,
       };
     default:
       return state;
@@ -190,6 +239,8 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const isRestoringRef = useRef<boolean>(state.isRestoring);
   const restoreStartedRef = useRef<boolean>(false);
   const completedSongRef = useRef<CompletedSong | null>(null);
+  // 新しく読み込むトラックにも今の再生速度を適用するため ref でも持つ
+  const playbackRateRef = useRef<number>(1);
   // 進捗を確認中のジョブ。キャンセルされたら null にし、確認処理はそれを見て止まる
   const activeJobIdRef = useRef<string | null>(null);
   // アップロード中にキャンセルされたら、送信を中止するために使う
@@ -344,7 +395,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const generateWaveform = (audioBuffer: AudioBuffer): number[] => {
     const data = audioBuffer.getChannelData(0);
-    const samples = 1000;
+    const samples = WAVEFORM_SAMPLES;
     const blockSize = Math.floor(data.length / samples);
     const waveform: number[] = [];
 
@@ -399,6 +450,9 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const audio = new Audio(URL.createObjectURL(blob));
     audio.crossOrigin = 'anonymous';
     audio.preload = 'auto';
+    // 速度を変えても音程は変えない（ブラウザの既定値だが明示しておく）
+    audio.preservesPitch = true;
+    audio.playbackRate = playbackRateRef.current;
 
     const mediaSource = audioContext.createMediaElementSource(audio);
     const gainNode = audioContext.createGain();
@@ -458,6 +512,30 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     dispatch({ type: 'SET_DURATION', payload: song.duration ?? 0 });
   };
 
+  // 点の数が少ない波形（ズーム対応前の 1000 点・最高 16 倍のころの 4000 点）で保存した曲を、細かい波形（WAVEFORM_SAMPLES 点）に作り直して保存する。
+  // 表示や再生は止めずに裏で行い、途中で別の曲に切り替えたらやめる
+  const upgradeWaveforms = async (songId: string, trackBlobs: TrackBlobs) => {
+    const isStillShown = () => songIdRef.current === songId;
+    try {
+      const { waveforms } = await analyzeTracks(
+        async trackId => {
+          const blob = trackBlobs[trackId];
+          if (!blob) throw new Error(`${trackId} のデータが保存されていません`);
+          return blob;
+        },
+        undefined,
+        () => !isStillShown(),
+      );
+      if (!isStillShown() || initialTracks.some(track => !waveforms[track.id])) return;
+      initialTracks.forEach(track => {
+        dispatch({ type: 'UPDATE_TRACK', payload: { trackId: track.id, updates: { waveform: waveforms[track.id] } } });
+      });
+      await updateSong(songId, { waveforms });
+    } catch (error) {
+      console.warn('波形を作り直せませんでした:', error);
+    }
+  };
+
   // ブラウザに保存されている曲を読み込んで表示する
   const restoreSong = async (songId: string) => {
     setRestoring(true);
@@ -489,6 +567,10 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
 
       showSong(song, trackBlobs, true);
+      // 波形の点数が少ない（ズーム対応前に保存した）曲は、表示したあと裏で細かい波形に作り直す
+      if (initialTracks.some(track => (song.waveforms?.[track.id]?.length ?? 0) < WAVEFORM_SAMPLES)) {
+        upgradeWaveforms(song.id, trackBlobs);
+      }
     } catch (error) {
       console.error('Failed to restore song:', error);
       // 壊れたデータを残すと毎回失敗するため削除する
@@ -737,6 +819,26 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // 縦棒（再生位置）が動いて表示範囲の外へ出たら、表示範囲を送って縦棒が見えるようにする。
+  // ・再生していて縦棒が表示範囲の右端に来たら、縦棒を右端に置いたまま、表示範囲を滑らかに右へ流し続ける
+  //   （2026-11-28 ユーザーの指示。前はページをめくるように、縦棒を左端へ飛ばしていた）
+  // ・時間の入力などで表示範囲から大きく外れた所へ飛んだときは、縦棒を真ん中に置く
+  // 縦棒が動いたときだけ判定するので、一時停止中にスクロールバーで表示範囲を動かしても引き戻さない
+  useEffect(() => {
+    if (state.zoom === 1 || state.duration === 0 || state.isDragging) return;
+    const playhead = state.currentTime / state.duration;
+    const viewWidth = 1 / state.zoom;
+    const viewEnd = state.viewStart + viewWidth;
+    // 再生で右端をわずかに越えた（1 フレーム分ほど）だけなら、流れ続けている途中とみなす
+    const justPassedRightEdge = state.isPlaying && playhead > viewEnd && playhead - viewEnd < viewWidth * 0.25;
+    if (justPassedRightEdge) {
+      dispatch({ type: 'SET_VIEW_START', payload: playhead - viewWidth });
+    } else if (playhead < state.viewStart || playhead > viewEnd) {
+      dispatch({ type: 'SET_VIEW_START', payload: playhead - 0.5 * viewWidth });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state.currentTime]);
+
   // 音量を変えたら保存する（スライダー操作中に何度も書き込まないよう少し待つ）
   useEffect(() => {
     const songId = songIdRef.current;
@@ -843,6 +945,26 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     dispatch({ type: 'SET_DRAG_POSITION', payload: position });
   };
 
+  const setPlaybackRate = (rate: number) => {
+    playbackRateRef.current = rate;
+    audioElementsRef.current.forEach(audio => {
+      audio.playbackRate = rate;
+    });
+    dispatch({ type: 'SET_PLAYBACK_RATE', payload: rate });
+  };
+
+  const setZoom = (zoom: number, anchorRatio?: number) => {
+    dispatch({ type: 'SET_ZOOM', payload: { zoom, anchorRatio } });
+  };
+
+  const setViewStart = (viewStart: number) => {
+    dispatch({ type: 'SET_VIEW_START', payload: viewStart });
+  };
+
+  const panView = (deltaRatio: number) => {
+    dispatch({ type: 'PAN_VIEW', payload: deltaRatio });
+  };
+
   const setIsDragging = (isDragging: boolean) => {
     dispatch({ type: 'SET_IS_DRAGGING', payload: isDragging });
   };
@@ -865,6 +987,10 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         removeSong,
         setDragPosition,
         setIsDragging,
+        setPlaybackRate,
+        setZoom,
+        setViewStart,
+        panView,
       }}
     >
       {children}

@@ -5,10 +5,14 @@ import ProcessingStatus from './components/ProcessingStatus';
 import TrackControls from './components/TrackControls';
 import AudioPlayer from './components/AudioPlayer';
 import SongList from './components/SongList';
+import PlaybackOptions from './components/PlaybackOptions';
+import ZoomScrollbar from './components/ZoomScrollbar';
+import { useDragAutoPan } from './utils/useDragAutoPan';
 import { MAX_SONGS } from './services/storage';
 
 const AppContent: React.FC = () => {
-  const { state, seekTo, dismissSaveError, dismissNotice, openCompletedSong } = useAudio();
+  const { state, seekTo, dismissSaveError, dismissNotice, openCompletedSong, panView, setZoom, setDragPosition, setIsDragging: setSharedDragging } = useAudio();
+  const { zoom, viewStart } = state;
   const { processingStatus, tracks, currentFileName, currentTime, duration } = state;
   const [dragProgress, setDragProgress] = React.useState(0);
   const [lastSeekTime, setLastSeekTime] = React.useState<number | null>(null);
@@ -95,35 +99,46 @@ const AppContent: React.FC = () => {
     return (event as MouseEvent).clientX;
   };
 
-  const handleStart = (clientX: number) => {
-    if (!tracksRef.current) return;
+  // ズーム中に縦棒を波形の端までドラッグしたら、表示範囲をその方向へ動かし続ける
+  const autoPan = useDragAutoPan();
+  const waveformRect = () => {
+    if (!tracksRef.current) return null;
     const rect = tracksRef.current.getBoundingClientRect();
     const leftSectionWidth = getLeftSectionWidth();
-    const x = clientX - rect.left - leftSectionWidth;
-    const waveformWidth = rect.width - leftSectionWidth;
-    const progress = Math.max(0, Math.min(1, x / waveformWidth));
-    setDragProgress(progress);
+    return { left: rect.left + leftSectionWidth, width: rect.width - leftSectionWidth };
+  };
+
+  // 波形を押してのドラッグは、ここだけで扱う（2026-11-28: 波形の部品でも同じドラッグを扱っていて、表示範囲を 2 重に動かし、
+  // 縦棒が端から内側に取り残された）。位置は全体の状態（dragPosition）にも入れ、各トラックの波形に縦の線を描かせる
+  const handleStart = (clientX: number) => {
+    if (!tracksRef.current || duration === 0) return;
     setLastSeekTime(null);
     setIsDragging(true);
+    setSharedDragging(true);   // ドラッグ中は、再生位置に合わせて表示範囲を動かす処理を止める
+    autoPan.start(waveformRect, clientX, progress => {
+      setDragProgress(progress);
+      setDragPosition(progress * duration);
+    });
   };
 
   const handleMouseMove = React.useCallback((event: MouseEvent | TouchEvent) => {
-    if (!isDragging || !tracksRef.current) return;
-    const rect = tracksRef.current.getBoundingClientRect();
-    const leftSectionWidth = window.innerWidth < 768 ? 120 : 200;
-    const x = getClientX(event) - rect.left - leftSectionWidth;
-    const waveformWidth = rect.width - leftSectionWidth;
-    const progress = Math.max(0, Math.min(1, x / waveformWidth));
-    setDragProgress(progress);
+    if (!isDragging) return;
+    autoPan.move(getClientX(event));
+    // autoPan は毎回作り直されるが、中身は ref で持っているので、どれを呼んでも同じドラッグを動かす
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isDragging]);
 
-  const handleMouseUp = React.useCallback(() => {
+  const handleMouseUp = React.useCallback((event: MouseEvent | TouchEvent) => {
     if (!isDragging) return;
-    
-    const newTime = dragProgress * duration;
+    const progress = autoPan.stop(getClientX(event)) ?? dragProgress;
+    const newTime = progress * duration;
+    setDragProgress(progress);
     setLastSeekTime(newTime);
     seekTo(newTime);
     setIsDragging(false);
+    setSharedDragging(false);
+    setDragPosition(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isDragging, dragProgress, duration, seekTo]);
 
   React.useEffect(() => {
@@ -150,9 +165,48 @@ const AppContent: React.FC = () => {
     : 0;
   
   const leftSectionWidth = getLeftSectionWidth();
+  // ズーム中は、曲全体の中の位置を表示範囲の中の位置に直して縦棒を置く。表示範囲の外なら縦棒は隠す
+  const playheadViewRatio = (playheadProgress - viewStart) * zoom;
+  // 再生中は縦棒を右端ちょうどに置いて流すので、計算の誤差で端からわずかにはみ出しても隠さない
+  const isPlayheadVisible = playheadViewRatio >= -1e-6 && playheadViewRatio <= 1 + 1e-6;
   const playheadLeftPx = containerWidth > 0
-    ? leftSectionWidth + playheadProgress * (containerWidth - leftSectionWidth)
+    ? leftSectionWidth + playheadViewRatio * (containerWidth - leftSectionWidth)
     : leftSectionWidth;
+
+  // 波形の上でのホイール操作。
+  // ・ピンチ（Ctrl + ホイール。Mac のトラックパッドのピンチもこれになる）：指の位置を中心に滑らかにズーム
+  // ・ズーム中の横スワイプ（Shift + ホイールも）：表示範囲を左右に動かす
+  // 縦方向のスクロールは邪魔しないよう、それ以外は何もしない
+  const zoomRef = React.useRef(zoom);
+  zoomRef.current = zoom;
+  React.useEffect(() => {
+    const element = tracksRef.current;
+    if (!element) return;
+    const handleWheel = (event: WheelEvent) => {
+      const rect = element.getBoundingClientRect();
+      const leftSectionWidth = getLeftSectionWidth();
+      const waveformWidth = rect.width - leftSectionWidth;
+      if (waveformWidth <= 0) return;
+
+      if (event.ctrlKey) {
+        event.preventDefault();
+        const anchorRatio = Math.max(0, Math.min(1, (event.clientX - rect.left - leftSectionWidth) / waveformWidth));
+        setZoom(zoomRef.current * Math.exp(-event.deltaY * 0.01), anchorRatio);
+        return;
+      }
+
+      if (zoomRef.current === 1) return;
+      const deltaX = event.shiftKey && event.deltaX === 0 ? event.deltaY : event.deltaX;
+      const isHorizontal = event.shiftKey ? deltaX !== 0 : Math.abs(deltaX) > Math.abs(event.deltaY);
+      if (!isHorizontal) return;
+      event.preventDefault();
+      panView(deltaX / waveformWidth);
+    };
+    element.addEventListener('wheel', handleWheel, { passive: false });
+    return () => element.removeEventListener('wheel', handleWheel);
+    // setZoom / panView は dispatch するだけ、倍率は zoomRef で最新を読むので、波形エリアが出たときに付ければよい
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showSeparation]);
 
   return (
     <div className="min-h-screen flex flex-col">
@@ -269,12 +323,16 @@ const AppContent: React.FC = () => {
                     onWaveformTouchStart={(e) => handleStart(e.touches[0].clientX)}
                   />
                 ))}
-                <div 
-                  className="absolute top-0 w-[2px] h-full bg-white shadow-[0_0_10px_rgba(255,255,255,0.6)] z-20 pointer-events-none"
-                  style={{ left: `${playheadLeftPx}px` }}
-                />
+                {isPlayheadVisible && (
+                  <div 
+                    className="absolute top-0 w-[2px] h-full bg-white shadow-[0_0_10px_rgba(255,255,255,0.6)] z-20 pointer-events-none"
+                    style={{ left: `${playheadLeftPx}px` }}
+                  />
+                )}
               </div>
 
+              <ZoomScrollbar />
+              <PlaybackOptions />
               <AudioPlayer />
             </div>
           )}

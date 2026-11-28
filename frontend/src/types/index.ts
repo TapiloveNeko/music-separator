@@ -81,4 +81,9 @@ export interface AppState {
   duration: number;
   dragPosition: number | null;
   isDragging: boolean;
+  // 再生速度（1 = 等倍）。曲を切り替えても引き継ぐ
+  playbackRate: number;
+  // 波形のズーム倍率（1 = 曲全体を表示）と、表示範囲の左端（曲全体を 0〜1 とした位置）
+  zoom: number;
+  viewStart: number;
 }
