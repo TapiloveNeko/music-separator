@@ -1,6 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { useAudio } from '../../contexts/AudioContext';
 
+// 最後に画面に表示していた進捗（%）。他の曲へ移動するとこの画面は一度消えるため、
+// 戻ってきたときに 0% から数え直さず、移動前の数値から続けて表示できるよう画面の外に覚えておく
+let lastShownProgress: { jobKey: string; progress: number } | null = null;
+
 const ProcessingStatus: React.FC = () => {
   const { state, cancelJob } = useAudio();
   const { processingStatus } = state;
@@ -10,7 +14,15 @@ const ProcessingStatus: React.FC = () => {
       cancelJob();
     }
   };
-  const [displayProgress, setDisplayProgress] = useState(0);
+  // ジョブを見分けるキー（アップロード中はまだ job_id が無いのでファイル名で代用する）
+  const jobKey = processingStatus.jobId ?? `upload:${processingStatus.fileName ?? ''}`;
+  const [displayProgress, setDisplayProgress] = useState(() =>
+    lastShownProgress && lastShownProgress.jobKey === jobKey ? lastShownProgress.progress : 0,
+  );
+
+  useEffect(() => {
+    lastShownProgress = { jobKey, progress: displayProgress };
+  }, [jobKey, displayProgress]);
 
   useEffect(() => {
     const targetProgress = processingStatus.progress;
