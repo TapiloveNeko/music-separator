@@ -33,15 +33,20 @@ jobs:
           sudo apt-get install -y -q ffmpeg > /dev/null
           curl -sfL -o a.ogg https://librosa.org/data/audio/Kevin_MacLeod_-_Vibe_Ace.hq.ogg
           curl -sfL -o v.ogg https://librosa.org/data/audio/198-209-0000.hq.ogg || cp a.ogg v.ogg
-          ffmpeg -loglevel error -y -i a.ogg -i v.ogg -filter_complex amix=inputs=2:duration=first -ar 44100 t.wav
+          ffmpeg -loglevel error -y -stream_loop -1 -i a.ogg -stream_loop -1 -i v.ogg -filter_complex amix=inputs=2:duration=first -t 240 -ar 44100 t.wav
           ID=$(curl -sf -F file=@t.wav localhost:7860/upload | python3 -c "import json,sys;print(json.load(sys.stdin)['job_id'])")
           S=$(date +%s)
           for i in $(seq 240); do
             R=$(curl -sf localhost:7860/status/$ID); T=$(echo "$R" | python3 -c "import json,sys;print(json.load(sys.stdin)['status'])")
             [ "$T" = processing ] || break; sleep 5
           done
-          echo "$(( $(date +%s) - S )) 秒 / $T"; echo "$R" | head -c 1500
+          echo "::notice title=4分の曲::$(( $(date +%s) - S )) 秒 / $T / $(echo "$R" | python3 -c "import json,sys;d=json.load(sys.stdin);i=d.get('audio_info') or {};print({k:v for k,v in i.items() if len(str(v))<80}, d.get('error',''))")"
           [ "$T" = completed ]
       - name: 記録
         if: always()
-        run: docker logs app 2>&1 | tail -60; docker stats --no-stream app || true
+        run: |
+          docker logs app 2>&1 | tail -60
+          G=$(docker exec app cat /sys/fs/cgroup/memory.peak || echo 0); N=$(docker exec app cat /sys/fs/cgroup/memory.current || echo 0)
+          A=$(docker exec app awk '/^anon /{print $2}' /sys/fs/cgroup/memory.stat || echo 0)
+          echo "::notice title=メモリ::最大 $((G/1048576))MB / 終わった後 $((N/1048576))MB（うちアプリの分 $((A/1048576))MB） / 大きさ $(docker images app --format '{{.Size}}')"
+          M=$(docker logs app 2>&1 | grep -E "ませんでした|Error|Traceback" | head -5 | tr '\n' '|'); echo "::notice title=代わりの動きになった所::${M:-なし}"
