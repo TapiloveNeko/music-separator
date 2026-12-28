@@ -1,6 +1,143 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { useAudio } from '../../contexts/AudioContext';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useAudio, GUIDE_LEAD } from '../../contexts/AudioContext';
 import { toFlatKey } from '../../utils/musicKey';
+import { KeyDetail } from '../../types';
+import RangeBars, { guideNotes } from './RangeBars';
+
+// 転調・一時的な外れ音の印。押すと、転調した所（例: 「3:10からG MINORへ転調」）と、外れ音ごとに流す範囲（例: 「0:53〜0:57の範囲内」）を出す。
+// 範囲を押すとその範囲だけ流れ、その下にカラオケのバーのような図（歌った音のバー・外れ音は赤・今の位置の縦線）を出す。
+// （歌詞を聞き取る・入れる機能は 2026-12-15 ユーザーの指示で取り除いた）
+// サーバーの範囲と図のデータの作り方の版（key_analysis.PHRASE_VERSION と同じ）
+const PHRASE_VERSION = 61;
+const mmssOf = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+
+const AccidentalMark: React.FC<{ detail?: KeyDetail }> = ({ detail }) => {
+  const { loadPhrases, playRange, stopPlayback, seekTo, state: audioState } = useAudio();
+  // 範囲を流した外れ音（"i-j"）。その下にカラオケのバーのような図を出す
+  const [shown, setShown] = useState<string | null>(null);
+  // 前に保存した曲で、範囲と図のデータを作っている最中か・作れなかった理由
+  const [phraseLoading, setPhraseLoading] = useState(false);
+  const [phraseLoadError, setPhraseLoadError] = useState<string | null>(null);
+  const [phraseWaiting, setPhraseWaiting] = useState(false);   // サーバーにつながるのを待っている
+  const [pinned, setPinned] = useState(false);
+  const open = pinned;
+  // 出す向き（メニューと同じく、下に入りきらなければ上に、右にはみ出すなら右端そろえに）。測るまでは見せない
+  const [place, setPlace] = useState<{ up: boolean; right: boolean } | null>(null);
+  const wrapRef = useRef<HTMLSpanElement>(null);
+  const tipRef = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    if (!open) { setPlace(null); return; }
+    const measure = () => {
+      const w = wrapRef.current, t = tipRef.current;
+      if (!w || !t) return;
+      const r = w.getBoundingClientRect(), gap = 8;
+      const below = window.innerHeight - r.bottom, above = r.top;
+      const up = below < t.offsetHeight + gap && above > below;
+      const right = r.left + t.offsetWidth > window.innerWidth - gap;
+      setPlace(p => (p && p.up === up && p.right === right ? p : { up, right }));
+    };
+    measure();
+    window.addEventListener('resize', measure);
+    window.addEventListener('scroll', measure, true);
+    return () => { window.removeEventListener('resize', measure); window.removeEventListener('scroll', measure, true); };
+  }, [open, pinned, detail, phraseLoading, phraseLoadError, phraseWaiting, shown]);
+  // 開いているときは、もう一度押すか、外を押すか、Esc で閉じる
+  useEffect(() => {
+    if (!pinned) return;
+    const onDown = (e: MouseEvent) => { if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setPinned(false); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setPinned(false); };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => { document.removeEventListener('mousedown', onDown); document.removeEventListener('keydown', onKey); };
+  }, [pinned]);
+  useEffect(() => { if (!pinned) setShown(null); }, [pinned]);
+  // 曲を表示したとき、範囲・図のデータのない（または作り方の版が古い）外れ音があれば（前に分離して保存した曲）、保存した歌声とベースから作る。
+  // 「!」を押すのを待たずに裏で始める（2026-12-22: 押してから作り始めていて、開くたびに待たされた）
+  const needPhrases = !!detail?.accidentals?.some(a => a.places.some(p => !p.phrase || !p.view || p.phrase_v !== PHRASE_VERSION));
+  useEffect(() => {
+    if (!needPhrases || phraseLoading || phraseLoadError) return;
+    setPhraseLoading(true);
+    loadPhrases(setPhraseWaiting).then(err => { setPhraseLoading(false); setPhraseWaiting(false); if (err) setPhraseLoadError(err); });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [needPhrases]);
+  const accs = detail?.accidentals || [];
+  const mods = detail?.modulations || [];
+  const unk = detail?.undetermined || [];
+  if (!detail || (accs.length === 0 && mods.length === 0 && unk.length === 0)) return null;
+  // 転調は「3:10からG MINORへ転調」だけを、出てきた順に 1 行ずつ出す（2026-12-25 ユーザー指定。セクション名は当てにならないので出さない）
+  const modLines = mods.map(m => `${mmssOf(m.start)}から${m.name}へ転調`);
+  const mmss = mmssOf;
+  return (
+    <span ref={wrapRef} className="relative inline-flex shrink-0 ml-2">
+      <span
+        role="button"
+        tabIndex={0}
+        aria-label="転調・一時的な外れ音"
+        aria-expanded={pinned}
+        onClick={() => setPinned(o => !o)}
+        onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setPinned(o => !o); } }}
+        className={`inline-flex items-center justify-center w-[20px] h-[20px] rounded-full border text-white text-[1.2rem] font-bold leading-none cursor-pointer transition-colors duration-200 ${
+          pinned ? 'bg-white/15 border-white/30' : 'bg-white/5 border-white/15 md:hover:bg-white/15'
+        }`}
+      >
+        !
+      </span>
+      {open && (
+        <span
+          ref={tipRef}
+          style={{ visibility: place ? 'visible' : 'hidden' }}
+          className={`absolute ${place?.up ? 'bottom-[26px]' : 'top-[26px]'} ${place?.right ? 'right-0' : 'left-0'} z-40 flex flex-col text-left text-[1.3rem] leading-relaxed font-normal text-white bg-[#0f1528] border border-white/20 rounded-[8px] px-4 py-3 shadow-[0_8px_24px_rgba(0,0,0,0.4)]`}
+        >
+          <span className="flex flex-col gap-3">
+            {modLines.length > 0 && <span className="whitespace-pre">{modLines.join('\n')}</span>}
+            {!needPhrases && accs.map((a, i) => (
+              <span key={a.note} className="flex flex-col">
+                <span>{a.note}</span>
+                {a.places.map((p, j) => {
+                  const id = `${i}-${j}`;
+                  return (
+                    <span key={id} className="flex flex-col">
+                      {/* 「0:53〜0:57の範囲内」（外れ音の 3 秒前〜終わって 1 秒後）。押すとその範囲だけ流れ、下に図を出す */}
+                        <span className="whitespace-nowrap">
+                          <button type="button" onClick={() => { setShown(id); playRange(p.phrase![0], p.phrase![1], guideNotes(p.view!, p.start, p.dur)); }}
+                            className="underline decoration-dotted underline-offset-4 cursor-pointer md:hover:text-sky-300">
+                            ▶ {mmss(p.phrase![0])}〜{mmss(p.phrase![1])}の範囲内
+                          </button>
+                        </span>
+                      {shown === id && (
+                        <span className="mt-1 mb-2 flex w-[min(460px,calc(100vw-64px))]">
+                          <RangeBars view={p.view!} range={p.phrase!} start={p.start} dur={p.dur} note={a.note} now={audioState.currentTime + (audioState.isPlaying ? GUIDE_LEAD : 0)}
+                            playing={audioState.isPlaying} onPlayFrom={t => playRange(t, p.phrase![1], guideNotes(p.view!, p.start, p.dur))} onStop={stopPlayback} onSeek={seekTo} />
+                        </span>
+                      )}
+                    </span>
+                  );
+                })}
+              </span>
+            ))}
+            {/* 作っている間は、外れ音の名前を入れた 1 文だけ出す（文はユーザー指定 2026-12-22）（前は同じ文が外れ音の数だけ並んだ） */}
+            {needPhrases && (
+              <span className="w-max max-w-[calc(100vw-64px)] whitespace-normal">
+                外れ音：{accs.map(a => a.note).join('・')}
+                {phraseLoadError
+                  ? <span className="block text-red-400">{phraseLoadError}</span>
+                  : phraseWaiting
+                    ? <span className="block text-white/70">サーバーにつながるのを待っています…</span>
+                    : 'の範囲を再生できるようにする準備をしています…'}
+              </span>
+            )}
+            {/* 歌声の音が 1 つの音階にまとまらず、キーを決められない所 */}
+            {unk.length > 0 && (
+              <span className="whitespace-pre">
+                {`判定できない所\n${unk.map(d => d.text || `${mmss(d.start)}〜${mmss(d.end)}：歌声の音が1つの音階にまとまらず、キーを決められません`).join('\n')}`}
+              </span>
+            )}
+          </span>
+        </span>
+      )}
+    </span>
+  );
+};
 
 const AudioPlayer: React.FC = () => {
   const { state, togglePlayback, exportTracks, resetApp, seekTo } = useAudio();
@@ -187,9 +324,14 @@ const AudioPlayer: React.FC = () => {
       <div className="flex flex-col md:flex-row items-center gap-3 md:gap-6 text-center md:text-left w-full md:w-auto">
         <div className="flex justify-between items-center w-full md:w-auto md:block">
           <div className="flex flex-col gap-1 text-left md:text-left">
-            <div className="whitespace-nowrap">
-              <span className="text-[1.5rem] md:text-[1.6rem] text-white">音楽調: </span>
-              <span className="text-[1.5rem] md:text-[1.6rem] font-medium">{audioInfo?.key ? toFlatKey(audioInfo.key) : '取得できませんでした'}</span>
+            {/* 「!」は文字の高さの真ん中にそろえる（文字の並びと「!」を横並びの箱にして、上下中央でそろえる） */}
+            <div className="whitespace-nowrap flex items-center">
+              <span>
+                {/* キーは歌声だけの判定（2026-12-11: 楽器だけの判定は正解を確かめる手段がないので出さない）。歌声のない曲は「歌声が検出できませんでした」 */}
+                <span className="text-[1.5rem] md:text-[1.6rem] text-white">歌声だけのキー判定: </span>
+                <span className="text-[1.5rem] md:text-[1.6rem] font-medium">{audioInfo?.key_detail?.no_vocals ? '歌声が検出できませんでした' : audioInfo?.key ? toFlatKey(audioInfo.key) : '取得できませんでした'}</span>
+              </span>
+              <AccidentalMark key={currentSongId ?? ''} detail={audioInfo?.key_detail} />
             </div>
             <div className="whitespace-nowrap">
               <span className="text-[1.5rem] md:text-[1.6rem] text-white">拍/分: </span>

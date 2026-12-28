@@ -1,5 +1,5 @@
 import axios from 'axios';
-import { UploadResponse, StatusResponse } from '../types';
+import { UploadResponse, StatusResponse, AccidentalPlace } from '../types';
 import { API_CONFIG } from '../config/api';
 
 const api = axios.create({
@@ -24,6 +24,27 @@ export const uploadFile = async (file: File, signal?: AbortSignal): Promise<Uplo
 export const getStatus = async (jobId: string): Promise<StatusResponse> => {
   const response = await api.get(`/status/${jobId}`);
   return response.data;
+};
+
+// 前に分離して保存した曲の、外れ音を流す範囲と、範囲を流すときの図のデータを作る。
+// vocals・bass は保存している歌声・ベースの WAV そのまま（分離の直後と同じ結果にするため）、places は [始まり, 長さ, 音名の番号, キーの根音] の並び
+// others は残りのトラック（ドラムなど）。図のバーを拍（1 小節を 8 等分した刻み）に合わせるのに使う
+export const requestPhrases = async (vocals: Blob, bass: Blob, places: [number, number, number, number][], others: Blob[] = []): Promise<{
+  ranges: [number, number][]; views: NonNullable<AccidentalPlace['view']>[]; version: number;
+}> => {
+  const formData = new FormData();
+  formData.append('vocals', vocals, 'vocals.wav');
+  formData.append('bass', bass, 'bass.wav');
+  formData.append('places', JSON.stringify(places));
+  others.forEach((b, i) => formData.append('others', b, `other${i}.wav`));
+  const response = await api.post('/phrases', formData, { headers: { 'Content-Type': 'multipart/form-data' }, timeout: 1800000 });
+  return response.data;
+};
+
+// サーバーが返した理由（detail）を取り出す。なければ null
+export const serverMessage = (error: unknown): string | null => {
+  const d = (error as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+  return typeof d === 'string' ? d : null;
 };
 
 export const downloadTrack = async (jobId: string, track: string): Promise<Blob> => {

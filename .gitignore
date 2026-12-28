@@ -1,11 +1,15 @@
 # Python
 venv/
+asr_venv/
 __pycache__/
 *.pyc
 *.pyo
 *.pyd
 .Python
 backend/venv/
+# All-In-One 用の別の Python 環境（backend/app/a1_run.py が使う）と、RMVPE などのモデルの重み（大きい・作り直せる）
+backend/a1venv/
+backend/models/
 
 # Node
 node_modules/
@@ -32,3 +36,7 @@ Thumbs.db
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
+
+# 確かめ用の歌詞（著作権があるので公開しない。Mac の中だけに置く）
+verify/lyrics/
+verify/lyrics_plain/

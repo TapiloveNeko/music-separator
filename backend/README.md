@@ -22,7 +22,7 @@ pinned: false
 ### ローカル開発（Dockerなし）
 
 > **Python のバージョンについて**  
-> `torch==2.1.0` / `numpy==1.24.3` は Python 3.11 までしか対応していないため、**Python 3.10〜3.11** を使用する（本番の `Dockerfile` は 3.10）。macOS 標準の `python3` は 3.9 のため使わない。
+> `torch==2.1.0` / `numpy==1.24.3` は Python 3.11 までしか対応していないため、**Python 3.11** を使用する（本番の `Dockerfile` も 3.11。scikit-learn 1.9.1 が 3.11 以上を必要とする）。macOS 標準の `python3` は 3.9 のため使わない。
 
 #### 初回セットアップ（`backend` フォルダで実行）
 
@@ -55,6 +55,12 @@ pinned: false
    ```bash
    pip install --upgrade pip
    pip install -r requirements.txt
+   ```
+
+   歌詞の聞き取り専用の環境も作る（外れ音の歌詞の場所を出すため。分離の環境と transformers の版がぶつかるので分けている。初回の聞き取りでモデルを数 GB ダウンロードする）
+   ```bash
+   python3.11 -m venv asr_venv
+   asr_venv/bin/pip install -r requirements-asr.txt
    ```
 
 6. 起動
@@ -112,7 +118,8 @@ gunicorn -k uvicorn.workers.UvicornWorker app.main:app --bind 0.0.0.0:7860
 - **楽器分離**: Demucs（AI音源分離モデル）
 - **Webサーバー**: FastAPI + Uvicorn/Gunicorn
 - **音響処理**: torch + torchaudio
-- **キー/BPM推定**: Essentia KeyExtractor / RhythmExtractor（librosa fallback）
+- **キー推定**: `app/key_analysis.py`（耳に近い判定。Essentia の KeyExtractor は使わない）。分離した歌声・ベース・伴奏から、曲全体のキーを判定し、歌声の転調と一時的な外れ音も含めて「G♭ MINOR + G MINOR + F, B♭」のように表す。曲の構成（`app/sections.py`）が分かるときは、曲全体の長調・短調をサビで決め、同じ音階のまま長調・短調だけが逆の区切りも出す（例: ゴールデンタイムラバーは「A♭ MAJOR + F MINOR」＝A メロだけ F マイナー）。外れ音は主旋律と同じくらいの大きさ（3dB 以内）の声だけ（間奏の掛け声などは数えない）。Demucs は分けるたびに曲をランダムに少しずらすので、分けた歌声がわずかに変わっても判定が変わらないことを、8 曲 × 4 通りの分離で確かめてある（2026-12-06）。外れ音の歌詞の場所は、画面の「!」を押して選んだ方法で裏で調べる（「歌詞を入れる」: 入れた歌詞に 1 音ずつの時刻を合わせる。約 2 分で、自動より正確。`POST /lyrics/{job_id}`）。「自動で調べる」は、歌声を息つぎで区切り、外れ音を含む区間とその 1 つ前の区間だけを（曲全体だと 7〜10 分かかったため。2〜4 分）3 種類の音声認識（Whisper large-v3-turbo・Whisper large-v3・Qwen3-ASR。`app/asr_worker.py` を `asr_venv` で動かす）で聞き取った候補から、区間ごとに歌声の発音に一番合うものを選び（Claude は使わない）、行を歌声の息つぎで区切り直して、歌詞の 1 音ずつの時刻を合わせて「0:56の「〜というの」の「うの」」（時刻は外れた音そのもの）のように場所を出す（画面のキーの横の ! にカーソルを当てると出る）。歌詞を調べている間は、外れた音の時刻と、曲の構成のどこか（`app/sections.py`。歌のメロディと伴奏の繰り返しから Aメロ・Bメロ・サビ・Cメロ・ラスサビと 1番・2番を推定）を「0:56の1番のBメロ」のように出す（分離の完了と同時。メロディの繰り返しがない曲は時刻だけ）。`app/kj/` は曲生成アプリ（music-generator/worker）の keyjudge.py・lyricmora.py・align.py・yomi.py の写しなので、直すときは両方そろえる
+- **BPM推定**: Essentia RhythmExtractor（librosa fallback）
 
 ## API エンドポイント
 

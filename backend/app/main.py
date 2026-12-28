@@ -1,4 +1,4 @@
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.responses import Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -7,6 +7,7 @@ import threading
 import io
 import tempfile
 import os
+import random
 import torch
 import torchaudio
 from demucs.pretrained import get_model
@@ -15,6 +16,7 @@ from collections import Counter
 from typing import Dict
 from pydub import AudioSegment
 import urllib.parse
+from . import key_analysis  # 耳に近いキーの判定（曲全体。歌声の転調・一時的な外れ音を含む）
 import subprocess
 import time
 
@@ -61,12 +63,13 @@ def load_demucs_model():
     print("Demucs model loaded successfully!")
 
 def get_audio_info(temp_file_path):
+  # キーは分離したあとに key_analysis で判定する（Essentia の KeyExtractor は使わない）。ここではテンポと長さだけ
   if not ESSENTIA_AVAILABLE:
     return {'key': '取得できませんでした', 'tempo': '取得できませんでした', 'duration': '取得できませんでした'}
   try:
     loader = es.MonoLoader(filename=temp_file_path)
     audio = loader()
-    key, scale, _ = es.KeyExtractor()(audio)
+    key, scale = None, None
     bpm, _, _, _, _ = es.RhythmExtractor2013(method="multifeature")(audio)
     percival_bpm = es.PercivalBpmEstimator()(audio)
     candidates = [b for base_bpm in [bpm, percival_bpm] 
@@ -74,7 +77,7 @@ def get_audio_info(temp_file_path):
       if 60 <= b <= 300]
     if candidates:
       bpm = Counter([round(b) for b in candidates]).most_common(1)[0][0]
-    return {'key': f'{key} {scale.upper()}', 'tempo': round(float(bpm), 1), 'duration': round(len(audio) / 44100.0, 1)}
+    return {'key': '取得できませんでした', 'tempo': round(float(bpm), 1), 'duration': round(len(audio) / 44100.0, 1)}
   except Exception as e:
     print(f"Error getting audio info: {e}")
     return {'key': '取得できませんでした', 'tempo': '取得できませんでした', 'duration': '取得できませんでした'}
@@ -181,22 +184,58 @@ def demucs_separation(audio_data, job_id, original_ext):
     progress_thread = threading.Thread(target=progress_counter, args=(job_id, stop_event), daemon=True)
     progress_thread.start()
     waveform = normalize_audio(waveform, 1.0).to(device)
+    # 分離は毎回同じずらし方（同じ乱数）で動かす。同じ曲からは必ず同じ音が出て、キーと外れ音の判定も必ず同じになる
+    # （2026-12-07: Demucs は分離のたびに曲を少しずらして処理するため、同じ曲でも歌声が少しずつ違い、境目すれすれの外れ音が出たり消えたりした）
+    random.seed(0)
+    torch.manual_seed(0)
     with torch.no_grad():
       sources = apply_model(demucs_model, waveform[None], device=device, pool=CancellablePool(cancel_event))[0]
+    t_after_sep = time.time()
     check_cancelled()
+    # 歌声だけのキーの判定に使う歌声の高さの読み取りを、すぐ別の処理で始める（トラックの保存・今の判定と同時に進めて、表示までの時間を延ばさない）
+    vocal_job = key_analysis.start_vocal_pitch(sources[demucs_model.sources.index('vocals')].cpu().numpy(), sr)
+    # 曲の区切りに使う All-In-One も、すぐ別の処理で始める（1 モデルで 3〜4 分の曲 10〜30 秒。キーの判定と同時に進める。2026-12-13、12-18 に 8 モデル→1 モデル）
+    a1_job = key_analysis.start_allin1({name: sources[i] for i, name in enumerate(demucs_model.sources)}, sr)
     tracks = {}
-    for i, name in enumerate(demucs_model.sources):
-      buffer = io.BytesIO()
-      # 分離された各トラック（vocals, guitar, bass, drums, piano, other）をWAV形式（PCM 16bit）でメモリ上のバッファに保存
-      torchaudio.save(buffer, normalize_audio(sources[i].cpu()), sr, format='wav', encoding='PCM_S', bits_per_sample=16, backend='soundfile')
-      tracks[name] = buffer.getvalue()
+
+    def save_tracks():
+      for i, name in enumerate(demucs_model.sources):
+        buffer = io.BytesIO()
+        # 分離された各トラック（vocals, guitar, bass, drums, piano, other）をWAV形式（PCM 16bit）でメモリ上のバッファに保存
+        torchaudio.save(buffer, normalize_audio(sources[i].cpu()), sr, format='wav', encoding='PCM_S', bits_per_sample=16, backend='soundfile')
+        tracks[name] = buffer.getvalue()
+    # トラックの保存は、キーの判定と同時に進める（どちらも相手の結果を使わない。歌声だけの判定を足した分の時間を取り戻すため。2026-12-11）
+    save_thread = threading.Thread(target=save_tracks, daemon=True)
+    save_thread.start()
     stop_event.set()
     progress_thread.join(timeout=1)
+    # 88-89%: キーの判定中（曲全体。歌声の転調・一時的な外れ音を含む）
+    processing_status[job_id]['progress'] = 88
+    check_cancelled()
+    key_state = None
+    try:
+      M, kres = key_analysis.judge_key({name: sources[i] for i, name in enumerate(demucs_model.sources)}, sr, pitch_job=vocal_job, a1_job=a1_job)
+      info['key'] = kres['label']
+      info['key_detail'] = key_analysis.detail(kres)
+      key_state = True
+    except Exception as e:
+      print(f"Job {job_id}: キーの判定に失敗: {e}")
+    save_thread.join()
+    # 外れ音を流す範囲（画面の「0:53〜0:57の範囲内」）と、範囲を流すときのバーの図のデータ。
+    # 図のバーは、外れ音の判定で読んだ歌声（M）そのものから作る（判定の音と必ず同じにするため）
+    if key_state and kres.get('accidentals'):
+      try:
+        key_analysis.add_ranges(info['key_detail'], M)
+      except Exception as e:
+        print(f"Job {job_id}: 外れ音の範囲を作れませんでした: {e}")
+    print(f"Job {job_id}: 分離の後にかかった時間 {time.time() - t_after_sep:.1f}秒", flush=True)
+    processing_status[job_id]['progress'] = 89
     # 90%: 音楽ファイル分離処理完了
     processing_status[job_id]['progress'] = 90
     time.sleep(0.5)  # フロントエンドが90%を確実にキャッチできるように少し待つ
     check_cancelled()
-    processing_status[job_id].update({'status': 'completed', 'progress': 100, 'tracks': tracks, 'audio_info': info, 'sample_rate': sr})
+    processing_status[job_id].update({'status': 'completed', 'progress': 100, 'tracks': tracks, 'audio_info': info, 'sample_rate': sr,
+                                      })
   except JobCancelled:
     print(f"Job {job_id}: Cancelled")
     cancelled = True
@@ -214,6 +253,26 @@ def demucs_separation(audio_data, job_id, original_ext):
     # mp4 は「保存」で元の動画と合成するため一時ファイルを残すが、キャンセル時は不要なので消す
     if original_ext.lower() != 'mp4' or cancelled:
       remove_file(temp_file)
+
+@app.post("/phrases")
+def phrases(vocals: UploadFile = File(...), bass: UploadFile = File(...), places: str = Form(...), others: list[UploadFile] = File(default=[])):
+  """前に分離して保存した曲（範囲・図のデータがない・版が古い）の、外れ音を流す範囲と図のデータを作る。
+  vocals・bass: 画面が保存している歌声・ベースの WAV そのまま（分離の直後と同じバイト列から同じ処理で作る）、
+  places: [[始まり, 長さ, 音名の番号, キーの根音], ...] の JSON。others: ほかのトラック（ドラムなど。図のバーを拍に合わせるのに使う）。{"ranges": [...], "views": [...], "version": 版} を返す"""
+  import json as _json
+  try:
+    got = key_analysis.range_views(vocals.file.read(), bass.file.read(), _json.loads(places), [o.file.read() for o in others])
+    return {"ranges": [g["range"] for g in got], "views": [{k: v for k, v in g.items() if k != "range"} for g in got], "version": key_analysis.PHRASE_VERSION}
+  except Exception as e:
+    print("外れ音の範囲を作れませんでした:", e, flush=True)
+    raise HTTPException(status_code=400, detail="外れ音の範囲を作れませんでした")
+
+
+@app.get("/key_detail/{job_id}")
+def key_detail(job_id: str):
+  if job_id not in processing_status or 'audio_info' not in processing_status[job_id]:
+    raise HTTPException(status_code=404, detail="Job not found")
+  return processing_status[job_id]['audio_info'].get('key_detail') or {}
 
 @app.post("/upload")
 async def upload_file(file: UploadFile = File(...)):
@@ -238,6 +297,7 @@ def status(job_id: str):
   if 'tracks' in status_data:
     status_data['tracks_available'] = list(status_data['tracks'].keys())
     del status_data['tracks']
+  status_data.pop('key_state', None)   # 歌詞の合わせ直し用に残している測定結果（画面には要らず、JSON にもできない）
   return status_data
 
 @app.get("/download/{job_id}/{track}")
@@ -358,3 +418,4 @@ def cancel_job(job_id: str):
 @app.on_event("startup")
 async def startup_event():
   load_demucs_model()
+  key_analysis.preload_syllables()

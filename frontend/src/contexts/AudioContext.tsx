@@ -8,6 +8,9 @@ import {
   cancelJob as requestCancelJob,
   isNotFoundError,
   isCanceledRequest,
+  requestPhrases,
+  healthCheck,
+  serverMessage,
 } from '../services/api';
 import {
   TrackBlobs,
@@ -27,6 +30,9 @@ import {
   MAX_SONGS,
 } from '../services/storage';
 
+// 外れ音の範囲の図の縦線に足す秒数（2026-12-19 からバーの音は曲と同じ <audio> の道で鳴らすので、バーの音には使わない）
+export const GUIDE_LEAD = 0;
+
 interface AudioContextType {
   state: AppState;
   uploadAudioFile: (file: File) => Promise<void>;
@@ -34,8 +40,13 @@ interface AudioContextType {
   togglePlayback: () => void;
   updateTrackVolume: (trackId: string, volume: number) => void;
   seekTo: (time: number) => void;
+  // start 秒から end 秒までだけを流す（終わりで止まる）。guide を渡すと、歌声に加えてその音 [始まり, 長さ, MIDI の番号] を鳴らす
+  playRange: (start: number, end: number, guide?: [number, number, number][]) => void;
+  stopPlayback: () => void;
   exportTracks: () => Promise<void>;
   resetApp: () => void;
+  // 外れ音の範囲・図のデータがない（前に分離して保存した）曲で、保存した歌声とベースから作る。うまくいかなければ理由を返す
+  loadPhrases: (onWaiting?: (waiting: boolean) => void) => Promise<string | null>;
   dismissSaveError: () => void;
   dismissNotice: () => void;
   openCompletedSong: () => void;
@@ -43,6 +54,8 @@ interface AudioContextType {
   removeSong: (songId: string) => Promise<void>;
   setDragPosition: (position: number | null) => void;
   setIsDragging: (isDragging: boolean) => void;
+  // 表示範囲のバーをドラッグしている間は、再生位置に合わせて表示範囲を動かさない（ドラッグとぶつかってガタつくため）
+  setScrollDragging: (dragging: boolean) => void;
   setPlaybackRate: (rate: number) => void;
   // anchorRatio: 波形エリアの左端を 0、右端を 1 としたときの、ズームの中心にする位置（ピンチした指の位置など）。
   // 省略時は、縦棒が見えていれば縦棒を、見えていなければ表示範囲の真ん中を中心にする
@@ -199,7 +212,6 @@ const audioReducer = (state: AppState, action: AudioAction): AppState => {
         processingStatus: state.processingStatus,
         // 選んだファイルの表示は、分離中・失敗時のアップロード画面でだけ使う
         currentFile: state.processingStatus.status === 'idle' ? null : state.currentFile,
-        playbackRate: state.playbackRate,
       };
     default:
       return state;
@@ -248,6 +260,9 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const activeJobIdRef = useRef<string | null>(null);
   // アップロード中にキャンセルされたら、送信を中止するために使う
   const uploadAbortRef = useRef<AbortController | null>(null);
+  const scrollDraggingRef = useRef(false);
+
+
 
   useEffect(() => {
     tracksRef.current = state.tracks;
@@ -280,6 +295,83 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
   }, []);
 
+  // 外れ音の範囲の図のバーの音（歌声と一緒に足して鳴らす。範囲を流していないときは null）
+  const guideRef = useRef<[number, number, number][] | null>(null);
+  // バーの音は、範囲の分だけ音の入ったファイルを作り、曲のトラックと同じ <audio> → スピーカーの道で、曲と一緒に再生する
+  // （2026-12-19: 前は Web Audio の発振器を <audio> の currentTime から時刻を計算して鳴らしていたが、<audio> の音が実際に出るまでの遅れは
+  //  ブラウザ・環境で違い（12/18 の Chrome では 0.13 秒、画面なしの Chrome では 0 秒）、バーの音が歌とずれた。曲と同じ道で鳴らせば遅れは同じになる）
+  const guideElRef = useRef<{ audio: HTMLAudioElement; src: MediaElementAudioSourceNode; start: number; url: string } | null>(null);
+  const silenceGuide = useCallback(() => {
+    const g = guideElRef.current;
+    if (!g) return;
+    g.audio.pause();
+    g.src.disconnect();
+    g.audio.src = '';
+    URL.revokeObjectURL(g.url);
+    guideElRef.current = null;
+  }, []);
+  const stopGuide = useCallback(() => {
+    silenceGuide();
+    guideRef.current = null;
+  }, [silenceGuide]);
+  // start 秒から end 秒までのバーの音（三角波、出だし 0.01 秒・終わり 0.02 秒で音量を上げ下げ）を作って、曲と同じ道につなぐ
+  const buildGuide = useCallback(async (notes: [number, number, number][], start: number, end: number) => {
+    const ctx = audioContextRef.current;
+    if (!ctx) return;
+    const sr = 44100;
+    const off = new OfflineAudioContext(1, Math.ceil((end - start + 0.5) * sr), sr);
+    for (const [s, d, m] of notes) {
+      const a = Math.max(s, start) - start, b = Math.min(s + d, end) - start;
+      if (b - a < 0.02) continue;
+      const osc = off.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.value = 440 * Math.pow(2, (m - 69) / 12);
+      const env = off.createGain();
+      env.gain.setValueAtTime(0, a);
+      env.gain.linearRampToValueAtTime(0.25, a + 0.01);
+      env.gain.setValueAtTime(0.25, Math.max(a + 0.01, b - 0.02));
+      env.gain.linearRampToValueAtTime(0, b);
+      osc.connect(env);
+      env.connect(off.destination);
+      osc.start(a);
+      osc.stop(b + 0.01);
+    }
+    const buf = await off.startRendering();
+    // 16bit の WAV にする
+    const x = buf.getChannelData(0), n = x.length;
+    const ab = new ArrayBuffer(44 + n * 2), v = new DataView(ab);
+    const str = (o: number, t: string) => { for (let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+    str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVE'); str(12, 'fmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, sr, true);
+    v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, n * 2, true);
+    for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, x[i])) * 0x7fff, true);
+    const url = URL.createObjectURL(new Blob([ab], { type: 'audio/wav' }));
+    const audio = new Audio(url);
+    audio.preload = 'auto';
+    audio.preservesPitch = true;
+    audio.playbackRate = playbackRateRef.current;
+    await new Promise<void>(r => { audio.addEventListener('canplaythrough', () => r(), { once: true }); audio.load(); });
+    const src = ctx.createMediaElementSource(audio);
+    src.connect(ctx.destination);
+    guideElRef.current = { audio, src, start, url };
+  }, []);
+  // バーの音のファイルの位置を、曲の位置（time 秒）に合わせる。範囲の外なら止める。play: 合わせた後に鳴らす
+  const placeGuide = useCallback((time: number, play: boolean) => {
+    const g = guideElRef.current;
+    if (!g || !guideRef.current) return null;
+    // <audio> の currentTime は 100 万分の 1 秒で切り捨てて返るので、範囲の頭ちょうどでもわずかに負になる。0.01 秒までは頭として扱う
+    // （2026-12-19: 止めて図を押してから ▶ を押すと、押した時刻が頭になり、この負のせいでバーの音を鳴らさずに抜けていた）
+    const t = time - g.start > -0.01 ? Math.max(0, time - g.start) : -1;
+    g.audio.playbackRate = playbackRateRef.current || 1;
+    if (t < 0 || t >= g.audio.duration) { g.audio.pause(); return null; }
+    g.audio.currentTime = t;
+    return play ? g.audio.play().catch(e => console.error('Play error:', e)) : null;
+  }, []);
+  const scheduleGuide = useCallback(() => {
+    const first = Array.from(audioElementsRef.current.values())[0];
+    if (first) placeGuide(first.currentTime, isPlayingRef.current);
+  }, [placeGuide]);
+
   const playAllTracks = useCallback(() => {
     const audioContext = audioContextRef.current;
     if (!audioContext) return;
@@ -288,11 +380,32 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       audioContext.resume();
     }
 
-    audioElementsRef.current.forEach(audio => {
-      audio.play().catch(e => console.error('Play error:', e));
-    });
+    const g = guideElRef.current;
+    const els = Array.from(audioElementsRef.current.values());
+    const plays = els.map(audio => audio.play().catch(e => console.error('Play error:', e)));
+    // バーの音のファイルは、曲が鳴り始めてから、その時の曲の位置に合わせて鳴らし、少し後にもう一度合わせ直す
+    // （<audio> ごとに鳴り始めの遅れが違い、同時に鳴らすと範囲の最初の音が 0.08 秒ほど早く鳴った）
+    if (g && guideRef.current) {
+      const resync = () => {
+        const f = Array.from(audioElementsRef.current.values())[0];
+        if (!f || guideElRef.current !== g || g.audio.paused || f.paused) return;
+        const drift = (g.audio.currentTime + g.start) - f.currentTime;
+        if (Math.abs(drift) > 0.01) g.audio.currentTime -= drift;
+      };
+      Promise.all(plays).then(() => {
+        const f = Array.from(audioElementsRef.current.values())[0];
+        if (!f || guideElRef.current !== g || f.paused) return;
+        const t = f.currentTime - g.start > -0.01 ? Math.max(0, f.currentTime - g.start) : -1;   // 切り捨てでわずかに負になる分は頭として扱う（placeGuide と同じ）
+        g.audio.playbackRate = playbackRateRef.current || 1;
+        if (t < 0 || t >= g.audio.duration) return;
+        g.audio.currentTime = t;
+        g.audio.play().then(() => { setTimeout(resync, 100); setTimeout(resync, 500); }).catch(e => console.error('Play error:', e));
+      });
+    }
   }, []);
 
+  // 外れ音の範囲だけを流しているときの、止める時刻（それ以外は null）
+  const rangeEndRef = useRef<number | null>(null);
   const startTimeUpdate = useCallback(() => {
     const updateTime = () => {
       const firstAudio = Array.from(audioElementsRef.current.values())[0];
@@ -302,6 +415,10 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       dispatch({ type: 'SET_CURRENT_TIME', payload: currentTime });
 
       if (currentTime >= durationRef.current && isPlayingRef.current) {
+        dispatch({ type: 'SET_PLAYING', payload: false });
+      } else if (rangeEndRef.current !== null && currentTime >= rangeEndRef.current && isPlayingRef.current) {
+        // 外れ音の範囲だけを流しているときは、範囲の終わりで止める
+        rangeEndRef.current = null;
         dispatch({ type: 'SET_PLAYING', payload: false });
       } else {
         animationFrameRef.current = requestAnimationFrame(updateTime);
@@ -323,15 +440,17 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     } else if (progress === 3) {
       return '音楽ファイルをサーバーに書き込み完了';
     } else if (progress >= 4 && progress <= 5) {
-      return '音楽ファイル情報（Key、BPM、曲の長さ）取得中';
+      return '音楽ファイル情報（BPM、曲の長さ）取得中';
     } else if (progress === 6) {
-      return '音楽ファイル情報（Key、BPM、曲の長さ）取得完了';
+      return '音楽ファイル情報（BPM、曲の長さ）取得完了';
     } else if (progress >= 7 && progress <= 9) {
       return '音楽ファイル読み込み、ステレオ・サンプルレート変換中';
     } else if (progress === 10) {
       return '音楽ファイル読み込み、ステレオ・サンプルレート変換完了';
     } else if (progress >= 11 && progress <= 87) {
       return '音楽ファイル分離処理中';
+    } else if (progress >= 88 && progress <= 89) {
+      return 'キー（転調・外れ音を含む）を判定中';
     } else if (progress === 100) {
       return '読み込み完了';
     }
@@ -345,12 +464,13 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     } else {
       stopAllTracks();
       stopTimeUpdate();
+      stopGuide();
     }
 
     return () => {
       stopTimeUpdate();
     };
-  }, [state.isPlaying, playAllTracks, startTimeUpdate, stopAllTracks, stopTimeUpdate]);
+  }, [state.isPlaying, playAllTracks, startTimeUpdate, stopAllTracks, stopTimeUpdate, stopGuide]);
 
   useEffect(() => {
     state.tracks.forEach(track => {
@@ -367,9 +487,11 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     audioElementsRef.current.forEach(audio => {
       audio.currentTime = clampedTime;
     });
+    // バーの音を鳴らしながら流している間に場所を動かしたら、動かした所から鳴らし直す
+    if (guideRef.current && isPlayingRef.current) scheduleGuide();
 
     dispatch({ type: 'SET_CURRENT_TIME', payload: clampedTime });
-  }, [state.duration]);
+  }, [state.duration, scheduleGuide]);
 
   const toErrorText = (error: unknown) =>
     error instanceof Error ? error.message : typeof error === 'string' ? error : 'Unknown error';
@@ -491,6 +613,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     gainNodesRef.current.clear();
 
     setDisplayedSongId(null, false);
+    playbackRateRef.current = 1;   // 再生速度は曲ごと。次に開く曲へ引き継がない（表示は RESET で 1 に戻る）
     dispatch({ type: 'RESET' });
   };
 
@@ -697,7 +820,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           activeJobIdRef.current = null;
           await finishJob(job, status.audio_info ?? null, result);
         } else if (status.status === 'processing') {
-          const currentProgress = Math.min(status.progress, 87);
+          const currentProgress = Math.min(status.progress, 89);
           setJobProgress(currentProgress, getProgressMessage(currentProgress));
           setTimeout(checkStatus, 1000);
         } else {
@@ -828,7 +951,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   // ・時間の入力などで表示範囲から大きく外れた所へ飛んだときは、縦棒を真ん中に置く
   // 縦棒が動いたときだけ判定するので、一時停止中にスクロールバーで表示範囲を動かしても引き戻さない
   useEffect(() => {
-    if (state.zoom === 1 || state.duration === 0 || state.isDragging) return;
+    if (state.zoom === 1 || state.duration === 0 || state.isDragging || scrollDraggingRef.current) return;
     const playhead = state.currentTime / state.duration;
     const viewWidth = 1 / state.zoom;
     const viewEnd = state.viewStart + viewWidth;
@@ -867,8 +990,34 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       console.warn('No audio tracks loaded yet');
       return;
     }
+    rangeEndRef.current = null;   // 自分で再生・停止したら、範囲だけ流すのはやめる
+    stopGuide();                  // バーの音もやめる
 
     dispatch({ type: 'SET_PLAYING', payload: !state.isPlaying });
+  };
+
+  // start 秒から end 秒までだけを流す（外れ音の範囲。終わりで止まる）
+  const playRange = async (start: number, end: number, guide?: [number, number, number][]) => {
+    if (audioElementsRef.current.size === 0) return;
+    silenceGuide();
+    guideRef.current = guide && guide.length ? guide : null;
+    if (guideRef.current) {
+      const want = guideRef.current;
+      await buildGuide(want, start, end);
+      if (guideRef.current !== want) return;   // 作っている間に別の範囲が押された
+    }
+    seekTo(start);
+    rangeEndRef.current = end;
+    // もう流れているとき（図を押してその場所から流し直すとき）は、ここで鳴らし直す
+    if (isPlayingRef.current) playAllTracks();
+    dispatch({ type: 'SET_PLAYING', payload: true });
+  };
+
+  // 止める（外れ音の範囲の図の「停止」）
+  const stopPlayback = () => {
+    rangeEndRef.current = null;
+    stopGuide();
+    dispatch({ type: 'SET_PLAYING', payload: false });
   };
 
   const updateTrackVolume = (trackId: string, volume: number) => {
@@ -958,6 +1107,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     audioElementsRef.current.forEach(audio => {
       audio.playbackRate = rate;
     });
+    if (guideElRef.current) guideElRef.current.audio.playbackRate = rate;   // バーの音も同じ速度に
     dispatch({ type: 'SET_PLAYBACK_RATE', payload: rate });
   };
 
@@ -973,9 +1123,86 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     dispatch({ type: 'PAN_VIEW', payload: deltaRatio });
   };
 
+  const setScrollDragging = (dragging: boolean) => {
+    scrollDraggingRef.current = dragging;
+  };
+
   const setIsDragging = (isDragging: boolean) => {
     dispatch({ type: 'SET_IS_DRAGGING', payload: isDragging });
   };
+
+
+  // 外れ音の範囲・図のデータを、画面とブラウザの保存の両方に入れる
+  const saveKeyDetail = async (songId: string, audioInfo: AudioInfo, detail: NonNullable<AudioInfo['key_detail']>) => {
+    const info: AudioInfo = { ...audioInfo, key_detail: detail };
+    try {
+      await updateSong(songId, { audioInfo: info });
+    } catch (error) {
+      console.warn('外れ音の場所を保存できませんでした:', error);
+    }
+    if (songIdRef.current === songId) dispatch({ type: 'SET_AUDIO_INFO', payload: info });
+  };
+
+  // 作っている途中の曲。同じ曲を 2 回頼まない・別の曲へ移っても 1 曲ずつ順に作る
+  const phraseJobsRef = useRef<Map<string, Promise<string | null>>>(new Map());
+  const phraseQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+
+  const loadPhrases = (onWaiting?: (waiting: boolean) => void): Promise<string | null> => {
+    const songId = state.currentSongId;
+    const audioInfo = state.audioInfo;
+    if (!songId || !audioInfo?.key_detail) return Promise.resolve('曲が選ばれていません');
+    const running = phraseJobsRef.current.get(songId);
+    if (running) return running;
+    const job = phraseQueueRef.current.then(() => makePhrases(songId, audioInfo, onWaiting));
+    phraseQueueRef.current = job;
+    phraseJobsRef.current.set(songId, job);
+    job.then(() => phraseJobsRef.current.delete(songId));
+    return job;
+  };
+
+  const makePhrases = async (songId: string, audioInfo: AudioInfo, onWaiting?: (waiting: boolean) => void): Promise<string | null> => {
+    const detail = audioInfo.key_detail;
+    if (!detail) return '曲が選ばれていません';
+    try {
+      const blobs = await getSongTracks(songId);
+      if (!blobs?.vocals || !blobs?.bass) return 'この曲の歌声とベースがブラウザに保存されていません';
+      // 外れ音を比べたキー（歌声と楽器を合わせた判定）のその時の音階の根音（サーバーの key_analysis.root_at と同じ決め方）
+      const rootAt = (t: number) => {
+        let r = detail.combined?.scale_root ?? detail.scale_root ?? 0;
+        (detail.combined?.modulations || []).forEach(m => { if (m.start <= t && t < m.end && m.scale_root !== undefined) r = m.scale_root; });
+        return r;
+      };
+      const FLAT = ['C', 'D♭', 'D', 'E♭', 'E', 'F', 'G♭', 'G', 'A♭', 'A', 'B♭', 'B'];
+      const places = detail.accidentals.flatMap(a => a.places.map(p => [p.start, p.dur, FLAT.indexOf(a.note), rootAt(p.start)] as [number, number, number, number]));
+      // 保存している歌声・ベースの WAV をそのまま送る（分離の直後と同じバイト列から作るので、何回やっても同じになる）
+      const others = Object.entries(blobs).filter(([k]) => k !== 'vocals' && k !== 'bass').map(([, b]) => b);
+      // サーバーにつながらない間は失敗にせず、つながるまで待ってから頼み直す（途中で切れた時も。頼み直しは 3 回まで）
+      let got: Awaited<ReturnType<typeof requestPhrases>> | null = null;
+      for (let tries = 0; !got; tries++) {
+        while (!(await healthCheck())) {
+          onWaiting?.(true);
+          await new Promise(resolve => setTimeout(resolve, 3000));
+        }
+        onWaiting?.(false);
+        try {
+          got = await requestPhrases(blobs.vocals, blobs.bass, places, others);
+        } catch (error) {
+          if (serverMessage(error) || tries >= 3) throw error;
+        }
+      }
+      const done = got;
+      let k = 0;
+      const accidentals = detail.accidentals.map(a => ({
+        ...a,
+        places: a.places.map(p => { const n = k++; return { ...p, phrase: done.ranges[n], view: done.views[n], phrase_v: done.version }; }),
+      }));
+      await saveKeyDetail(songId, audioInfo, { ...detail, accidentals });
+      return null;
+    } catch (error) {
+      return serverMessage(error) || '外れ音の範囲を作れませんでした';
+    }
+  };
+
 
   return (
     <AudioContext.Provider
@@ -986,8 +1213,11 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         togglePlayback,
         updateTrackVolume,
         seekTo,
+        playRange,
+        stopPlayback,
         exportTracks,
         resetApp,
+        loadPhrases,
         dismissSaveError,
         dismissNotice,
         openCompletedSong,
@@ -995,6 +1225,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         removeSong,
         setDragPosition,
         setIsDragging,
+        setScrollDragging,
         setPlaybackRate,
         setZoom,
         setViewStart,

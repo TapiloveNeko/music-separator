@@ -1,0 +1,47 @@
+# 公開用の Dockerfile が最後まで組み立てられ、分離とキー判定まで動くかを、Hugging Face に上げる前に GitHub のコンピューターで確かめる
+name: docker-test
+on:
+  workflow_dispatch:
+  push:
+    paths: ["backend/**", ".github/workflows/docker-test.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: docker-test
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: 組み立て
+        run: docker build -t app backend
+      - name: 大きさ
+        run: docker images app
+      - name: 起動（Hugging Face と同じ、root ではないユーザー・CPU 2 つ・メモリ 16GB）
+        run: |
+          docker run -d --name app --user 1000 --cpus 2 --memory 15g -p 7860:7860 app
+          for i in $(seq 90); do curl -sf localhost:7860/health && break; sleep 2; done
+          curl -sf localhost:7860/health
+      - name: 判定の部品が全部動くか
+        run: |
+          docker exec app python -c "from beat_this.inference import Audio2Beats; Audio2Beats(checkpoint_path='final0', device='cpu', dbn=False); print('beat_this ok')"
+          docker exec app a1venv/bin/python -c "import allin1; print('allin1 ok')"
+      - name: 曲を分けてキーまで判定する（公開の試験用の音: 歌なしの曲に英語の朗読を重ねたもの）
+        run: |
+          sudo apt-get install -y -q ffmpeg > /dev/null
+          curl -sfL -o a.ogg https://librosa.org/data/audio/Kevin_MacLeod_-_Vibe_Ace.hq.ogg
+          curl -sfL -o v.ogg https://librosa.org/data/audio/198-209-0000.hq.ogg || cp a.ogg v.ogg
+          ffmpeg -loglevel error -y -i a.ogg -i v.ogg -filter_complex amix=inputs=2:duration=first -ar 44100 t.wav
+          ID=$(curl -sf -F file=@t.wav localhost:7860/upload | python3 -c "import json,sys;print(json.load(sys.stdin)['job_id'])")
+          S=$(date +%s)
+          for i in $(seq 240); do
+            R=$(curl -sf localhost:7860/status/$ID); T=$(echo "$R" | python3 -c "import json,sys;print(json.load(sys.stdin)['status'])")
+            [ "$T" = processing ] || break; sleep 5
+          done
+          echo "$(( $(date +%s) - S )) 秒 / $T"; echo "$R" | head -c 1500
+          [ "$T" = completed ]
+      - name: 記録
+        if: always()
+        run: docker logs app 2>&1 | tail -60; docker stats --no-stream app || true

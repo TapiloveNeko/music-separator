@@ -25,10 +25,42 @@ export interface Notice {
   canOpenCompletedSong?: boolean;
 }
 
+// 一時的な外れ音の 1 か所（外れた音の始まりの秒数と長さ）
+export interface AccidentalPlace {
+  start: number;
+  dur: number;
+  text?: string;
+  phrase?: [number, number]; // 流す範囲（外れ音の 3 秒前〜外れ音が終わって 1 秒後）の始まりと終わりの秒数
+  phrase_v?: number; // 範囲と図のデータの作り方の版（古い版なら作り直す）
+  // 範囲を流すときのカラオケのバーのような図のデータ（外れ音の判定と同じ読み方で読んだ歌の音 [始まり, 長さ, MIDI の番号] と、外れ音の高さ）
+  view?: { bars: [number, number, number][]; midi: number | null; red?: ([number, number] | [number, number, number])[] };
+}
+
+export interface Accidental {
+  note: string; // 例: "F"、"B♭"
+  places: AccidentalPlace[];
+}
+
+// キーの判定の詳しい結果（曲全体。歌声の転調・一時的な外れ音を含む）
+export interface KeyDetail {
+  label: string; // 例: "G♭ MINOR + G MINOR + F, B♭"
+  accidentals: Accidental[];
+  // 転調（例: name "D MAJOR"、start 204。画面には「3:24から転調」と出す）
+  modulations?: { name: string; text?: string; start: number; end: number }[];
+  // 歌声と楽器を合わせた判定のキー（外れ音はこのキーと比べている）の音階の根音（0=C … 11=B。長調の主音）と、その転調
+  combined?: { scale_root?: number; modulations?: { start: number; end: number; scale_root?: number }[] };
+  scale_root?: number; // 曲全体のキーの音階の根音
+  // 歌声が検出できなかった（インストの曲）。キーは出さない
+  no_vocals?: boolean;
+  // 歌声の音が 1 つの音階にまとまらず、キーを決められない所（例: text "2:31〜2:51：歌声の音が1つの音階にまとまらず、キーを決められません"）
+  undetermined?: { start: number; end: number; text?: string }[];
+}
+
 export interface AudioInfo {
   key: string;
   tempo: number;
   duration: number;
+  key_detail?: KeyDetail;
 }
 
 export interface UploadResponse {
