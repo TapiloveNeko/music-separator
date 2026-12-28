@@ -43,6 +43,9 @@ COPY app/ ./app/
 # ポート7860を公開
 EXPOSE 7860
 
+# Hugging Face の無料の構成は CPU 2 つ。決めないと、部品が「見えている CPU の数」だけ同時に動こうとして、かえって遅くなる
+ENV OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 NUMBA_NUM_THREADS=2 SYL_THREADS=2 PYTHONUNBUFFERED=1
+
 # アプリケーションを起動
 # --timeout 0: 初期設定では、30 秒返事がないと処理ごと強制終了される。キーの判定中は CPU を使い切って返事が遅れるので、止めないようにする（Mac の uvicorn と同じ動き）
 CMD ["gunicorn", "-k", "uvicorn.workers.UvicornWorker", "app.main:app", "--bind", "0.0.0.0:7860", "--timeout", "0"]
