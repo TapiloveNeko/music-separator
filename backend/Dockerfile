@@ -44,4 +44,5 @@ COPY app/ ./app/
 EXPOSE 7860
 
 # アプリケーションを起動
-CMD ["gunicorn", "-k", "uvicorn.workers.UvicornWorker", "app.main:app", "--bind", "0.0.0.0:7860"]
+# --timeout 0: 初期設定では、30 秒返事がないと処理ごと強制終了される。キーの判定中は CPU を使い切って返事が遅れるので、止めないようにする（Mac の uvicorn と同じ動き）
+CMD ["gunicorn", "-k", "uvicorn.workers.UvicornWorker", "app.main:app", "--bind", "0.0.0.0:7860", "--timeout", "0"]
