@@ -18,10 +18,11 @@ RUN pip install --no-cache-dir torch==2.1.0 torchaudio==2.1.0 --index-url https:
     && pip install --no-cache-dir -r requirements.txt
 
 # 曲の区切りの推定（All-In-One）。部品の版がアプリと違うので、別の環境 /app/a1venv に入れる（app/a1_run.py・key_analysis.py の A1_PY）
+# NATTEN_N_WORKERS=1: 決めないと「見えている CPU の数の 1/4」を同時に動かし、CPU の多い Hugging Face の組み立て機で 25 分以上進まなかった
 RUN python -m venv a1venv && export PATH=/app/a1venv/bin:$PATH \
     && pip install --no-cache-dir torch==2.1.0 torchaudio==2.1.0 --index-url https://download.pytorch.org/whl/cpu \
     && pip install --no-cache-dir numpy==1.26.4 cython==3.3.2 mido==1.3.3 scipy==1.17.1 "setuptools<70" wheel packaging cmake==3.27.9 soundfile==0.14.0 \
-    && pip install --no-cache-dir --no-build-isolation natten==0.15.1 \
+    && NATTEN_N_WORKERS=1 pip install --no-cache-dir --no-build-isolation natten==0.15.1 \
     && pip install --no-cache-dir --no-build-isolation git+https://github.com/CPJKU/madmom@27f032e8947204902c675e5e341a3faf5dc86dae \
     && pip install --no-cache-dir --no-deps allin1==1.1.0 \
     && pip install --no-cache-dir demucs==4.0.1 huggingface_hub==2.7.0 omegaconf==2.3.1 hydra-core==1.3.8 matplotlib==3.11.2 librosa==0.11.0 scikit-learn==1.9.1 \
