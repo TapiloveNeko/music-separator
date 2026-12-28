@@ -22,7 +22,7 @@ const AccidentalMark: React.FC<{ detail?: KeyDetail }> = ({ detail }) => {
   const [pinned, setPinned] = useState(false);
   const open = pinned;
   // 出す向き（メニューと同じく、下に入りきらなければ上に、右にはみ出すなら右端そろえに）。測るまでは見せない
-  const [place, setPlace] = useState<{ up: boolean; right: boolean } | null>(null);
+  const [place, setPlace] = useState<{ up: boolean; x: number } | null>(null);
   const wrapRef = useRef<HTMLSpanElement>(null);
   const tipRef = useRef<HTMLSpanElement>(null);
   useLayoutEffect(() => {
@@ -34,7 +34,9 @@ const AccidentalMark: React.FC<{ detail?: KeyDetail }> = ({ detail }) => {
       const below = window.innerHeight - r.bottom, above = r.top;
       const up = below < t.offsetHeight + gap && above > below;
       const right = r.left + t.offsetWidth > window.innerWidth - gap;
-      setPlace(p => (p && p.up === up && p.right === right ? p : { up, right }));
+      // 右端そろえにすると左にはみ出す幅（スマホ）では、画面の左端から gap だけ空けた所に置く（2026-12-28）
+      const x = Math.max(right ? r.width - t.offsetWidth : 0, gap - r.left);
+      setPlace(p => (p && p.up === up && p.x === x ? p : { up, x }));
     };
     measure();
     window.addEventListener('resize', measure);
@@ -85,8 +87,8 @@ const AccidentalMark: React.FC<{ detail?: KeyDetail }> = ({ detail }) => {
       {open && (
         <span
           ref={tipRef}
-          style={{ visibility: place ? 'visible' : 'hidden' }}
-          className={`absolute ${place?.up ? 'bottom-[26px]' : 'top-[26px]'} ${place?.right ? 'right-0' : 'left-0'} z-40 flex flex-col text-left text-[1.3rem] leading-relaxed font-normal text-white bg-[#0f1528] border border-white/20 rounded-[8px] px-4 py-3 shadow-[0_8px_24px_rgba(0,0,0,0.4)]`}
+          style={{ visibility: place ? 'visible' : 'hidden', left: place?.x ?? 0 }}
+          className={`absolute ${place?.up ? 'bottom-[26px]' : 'top-[26px]'} z-40 flex flex-col text-left text-[1.3rem] leading-relaxed font-normal text-white bg-[#0f1528] border border-white/20 rounded-[8px] px-4 py-3 shadow-[0_8px_24px_rgba(0,0,0,0.4)]`}
         >
           <span className="flex flex-col gap-3">
             {modLines.length > 0 && <span className="whitespace-pre">{modLines.join('\n')}</span>}
@@ -322,14 +324,15 @@ const AudioPlayer: React.FC = () => {
       </div>
 
       <div className="flex flex-col md:flex-row items-center gap-3 md:gap-6 text-center md:text-left w-full md:w-auto">
-        <div className="flex justify-between items-center w-full md:w-auto md:block">
-          <div className="flex flex-col gap-1 text-left md:text-left">
+        <div className="flex justify-between items-center gap-4 w-full md:w-auto md:block">
+          <div className="flex flex-col gap-1 min-w-0 text-left md:text-left">
             {/* 「!」は文字の高さの真ん中にそろえる（文字の並びと「!」を横並びの箱にして、上下中央でそろえる） */}
-            <div className="whitespace-nowrap flex items-center">
-              <span>
+            {/* スマホの幅では、転調などでキーの表記が長いと画面からはみ出して「!」が押せなくなるので折り返す（2026-12-28） */}
+            <div className="md:whitespace-nowrap flex items-center">
+              <span className="min-w-0">
                 {/* キーは歌声だけの判定（2026-12-11: 楽器だけの判定は正解を確かめる手段がないので出さない）。歌声のない曲は「歌声が検出できませんでした」 */}
                 <span className="text-[1.5rem] md:text-[1.6rem] text-white">歌声だけのキー判定: </span>
-                <span className="text-[1.5rem] md:text-[1.6rem] font-medium">{audioInfo?.key_detail?.no_vocals ? '歌声が検出できませんでした' : audioInfo?.key ? toFlatKey(audioInfo.key) : '取得できませんでした'}</span>
+                <span className="text-[1.5rem] md:text-[1.6rem] font-medium">{audioInfo?.key_detail?.no_vocals ? '歌声が検出できませんでした' : audioInfo?.key ? toFlatKey(audioInfo.key).replace(/ (?=MAJOR|MINOR)/g, '\u00a0') : '取得できませんでした'}</span>
               </span>
               <AccidentalMark key={currentSongId ?? ''} detail={audioInfo?.key_detail} />
             </div>
@@ -338,7 +341,7 @@ const AudioPlayer: React.FC = () => {
               <span className="text-[1.5rem] md:text-[1.6rem] font-medium">{audioInfo?.tempo || '取得できませんでした'}</span>
             </div>
           </div>
-          <div className="whitespace-nowrap md:hidden text-right">
+          <div className="whitespace-nowrap shrink-0 md:hidden text-right">
             <span className="text-[1.5rem] text-white">ファイル形式: </span>
             <span className="text-[1.5rem] font-medium">mp3</span>
           </div>
