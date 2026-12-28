@@ -37,6 +37,32 @@ def scale(r):
 
 
 # ---------------------------------------------------------------- 測る
+def unrounded_pitch(v16, raw, sr=16000, fmin=80, fmax=800, N=2048, hop=320):
+    """pyin が 0.1 半音刻みに丸める前の歌声の高さ。raw: pyin の結果（MIDI。声のない所は NaN）
+    pyin は、波形の周期から測った高さを 0.1 半音刻みに丸めてから答える。丸めた値を「0.3 半音以内か」の線と比べると、ちょうど 0.3 に
+    乗る音が多く、計算の端数（0.30000000000001）で、同じ曲なのに Mac とサーバーで外れ音が変わった
+    （2026-12-28。本当のずれは 0.279 と 0.208。ユーザー: 端数を切り捨ててそろえるのではなく、厳密に測る）。
+    pyin と同じ計算で周期の候補を出し、pyin が選んだ高さに丸められる候補の、丸める前の値を返す（見つからない所は raw のまま）"""
+    import librosa
+    from librosa.core import pitch as P
+    y = np.pad(v16, (N // 2, N // 2))
+    fr = librosa.util.frame(y, frame_length=N, hop_length=hop)
+    a, b = int(np.floor(sr / fmax)), min(int(np.ceil(sr / fmin)), N - 1)
+    out = raw.copy()
+    for s in range(0, min(fr.shape[1], len(raw)), 4000):   # 一度に全部だとメモリを使うので、80 秒ずつ
+        Y = P._cumulative_mean_normalized_difference(fr[:, s:s + 4000], a, b)
+        T = librosa.util.localmin(Y, axis=0)
+        T[0] = Y[0] < Y[1]
+        m = librosa.hz_to_midi(sr / (a + np.arange(Y.shape[0])[:, None] + P._parabolic_interpolation(Y)))
+        r = raw[s:s + 4000]
+        n = min(len(r), m.shape[1])
+        d = np.where(T[:, :n], np.abs(m[:, :n] - np.nan_to_num(r[:n], nan=-99.0)), np.inf)
+        k, j = d.argmin(0), np.arange(n)
+        ok = d[k, j] <= 0.0501   # 0.1 刻みに丸めたときのずれは 0.05 まで
+        out[s:s + n][ok] = m[k, j][ok]
+    return out
+
+
 def measure(vocals16, bass16, acc22):
     """分離した音から、判定に使うものを測る。vocals16・bass16 は 16kHz、acc22 は 22.05kHz（ベース・ドラム以外の楽器の和）"""
     import librosa
@@ -51,6 +77,7 @@ def measure(vocals16, bass16, acc22):
     # 曲の高さのずれ（A=440 から）。ベースの成分から求める（歌は揺れが大きく、ずれを測り違える）
     TU = float(librosa.estimate_tuning(y=bass16, sr=16000, n_fft=4096, resolution=0.01, bins_per_octave=12))
     vm = raw - TU
+    VF = unrounded_pitch(vocals16, raw) - TU
     rms = librosa.feature.rms(y=vocals16, hop_length=320, frame_length=640)[0]
     LD = 20 * np.log10(rms + 1e-9)
     ONS = []   # 音量の谷（文字の切れ目）
@@ -64,7 +91,7 @@ def measure(vocals16, bass16, acc22):
     bs = _bass_frames(bass16, TU, hop_acc)
     # 伴奏の大きさ（歌声に対する dB）。伴奏のない歌声だけの音源では、分けた伴奏はほぼ無音の雑音になる
     acc_rel = 20 * np.log10((np.sqrt(np.mean(acc22 ** 2)) + np.sqrt(np.mean(bass16 ** 2)) + 1e-12) / (np.sqrt(np.mean(vocals16 ** 2)) + 1e-12))
-    return dict(vm=vm, TU=TU, LD=LD, ONS=ONS, CQ=CQ, FC=FC, ch=ch, bs=bs, hop_acc=hop_acc, dur=len(vocals16) / 16000, acc_rel_db=float(acc_rel), AQ=AQ)
+    return dict(vm=vm, VF=VF, TU=TU, LD=LD, ONS=ONS, CQ=CQ, FC=FC, ch=ch, bs=bs, hop_acc=hop_acc, dur=len(vocals16) / 16000, acc_rel_db=float(acc_rel), AQ=AQ)
 
 
 def accomp_cqt(acc22):
@@ -2087,6 +2114,9 @@ def find_accidentals(M, g, segs, reliable, notes_by_root, lref):
     if not reliable:
         return []
     vm, LD = M["vm"], M["LD"]
+    # 半音からのずれを線と比べる所（on_pitch の最後と centered）は、丸める前の高さで測る（unrounded_pitch）。
+    # 音の切れ端を分ける所などまで丸める前の高さにすると、ケイドイドに正解にない E（0:39）が出たので、そこは丸めた高さのまま（2026-12-28）
+    vf = M.get("VF", vm)
     L = M["dur"]
     sg = ~np.isnan(vm[:len(LD)])
 
@@ -2204,13 +2234,13 @@ def find_accidentals(M, g, segs, reliable, notes_by_root, lref):
         if 0 < k0 <= int(round((SCOOP_STAY + 0.04) / HOP)) and len(r0) >= k0 + 6 and np.all(r0[k0:k0 + 6] <= 0.5):
             s = (i0 + k0 + 0.5) * HOP
             d = (i1 - i0 - k0) * HOP
-        v = vm[int(s / HOP):int((s + d) / HOP)]
+        v = vf[int(s / HOP):int((s + d) / HOP)]
         v = v[~np.isnan(v)] + TU
         if not len(v):
             return False
         # その歌手の前後 3 秒のふだんの高さ（全体に高め・低めに歌う所）を引いてから測る
         # （2026-12-06: ゴールデンタイムラバー 4:34 は全体に 0.2 半音高く、引かずに測ると分離ごとに 71%・75% と境目を行き来した）
-        w = vm[max(0, int((s - 3) / HOP)):int((s + 3) / HOP)]
+        w = vf[max(0, int((s - 3) / HOP)):int((s + 3) / HOP)]
         w = w[~np.isnan(w)] + TU
         loc = float(np.median(w - np.round(w))) if len(w) else 0.0
         dist = np.minimum(np.abs((v - p) - 12 * np.round((v - p) / 12) - loc), 12)
@@ -2301,9 +2331,9 @@ def find_accidentals(M, g, segs, reliable, notes_by_root, lref):
         """音の高さの中心が、その歌手の前後 3 秒のふだんのずれと比べて、半音の真ん中にあるか（2 つの音の間で歌っている声は読み違い）。
         （2026-12-06: 落花流水の「未来」の「未」の G は +0.2 半音（A から下がる途中）、ゴールデンタイムラバーの「キメて」の「キ」の A は +0.3 半音で、
          ユーザーの正解にない音。本物の FIRE BIRD の E・B、落花流水の F・B♭、Into the Sky の D♭ はどれも 0.1 半音以内）"""
-        v = vm[int(s / HOP):max(int(s / HOP) + 1, int((s + d) / HOP))]
+        v = vf[int(s / HOP):max(int(s / HOP) + 1, int((s + d) / HOP))]
         v = v[~np.isnan(v)] + TU
-        w = vm[max(0, int((s - 3) / HOP)):int((s + 3) / HOP)]
+        w = vf[max(0, int((s - 3) / HOP)):int((s + 3) / HOP)]
         w = w[~np.isnan(w)] + TU
         if not len(v) or not len(w):
             return False
@@ -2706,6 +2736,7 @@ def use_vocal_only(M, res, secs, vm, err=None):
     Mv = dict(M)
     vm = vm[:len(M["vm"])]
     Mv["vm"] = np.r_[vm, np.full(len(M["vm"]) - len(vm), np.nan)]
+    Mv.pop("VF", None)   # RMVPE の高さは丸められていないので、そのまま使う
     if not has_vocals(Mv):
         # 歌声のない曲（インスト）: キーを出さず「歌声が検出できませんでした」
         res.update(no_vocals=True, modulations=[], accidentals=[], label="")

@@ -18,3 +18,6 @@ beat-this @ https://github.com/CPJKU/beat_this/archive/b95c8ab0c58c2d9fcfd40508a
 pykakasi==2.3.0  # 聞き取った歌詞をかな・ローマ字にする（app/kj/syllables.py）
 
 setuptools<81
+# 判定に使う部品のうち、上の部品と一緒に入るもの。版を決めないと公開版だけ新しい版になるので、Mac で確かめた版にそろえる（2026-12-28）
+soxr==1.1.0
+ctranslate2==4.9.4
