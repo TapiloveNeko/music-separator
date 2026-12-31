@@ -33,6 +33,7 @@ TAIL_GAP = 3.0
 HEAD_EXCITE = 1.0
 # サビらしさ（歌の高さ＋明るさ×0.5＋全体の大きさ×0.5。曲の中で標準化）がこれ以上の区切りを、盛り上がっている所とみなす
 CHORUS_TH = 0.4
+ARR_RATIO = 2.0   # 伴奏の変わり方が飛び抜けて大きいとみなす、2 番手との比（B メロの頭を決めるとき）
 REP_TH = 0.35   # 1 番の中で同じフレーズの繰り返しと見なす似ている度合い（A・B の境目を決めるとき）
 
 
@@ -157,6 +158,23 @@ def _chroma_change(M, x, a, b, W=8.0, L=8):
         return -1.0
     Lx, Rx = Z[:, lo:k], Z[:, k:hi]
     return float(((Lx.T @ Lx).mean() + (Rx.T @ Rx).mean()) / 2 - (Lx.T @ Rx).mean())
+
+
+def _arrange_change(stems, W=8.0, step=0.1):
+    """伴奏の変わり方を返す関数: x 秒の前後 W 秒で、各楽器（歌以外）の大きさと全体の音色の平均がどれだけ違うか。人は、楽器の入り方・鳴らし方が変わった所で構成が変わったと聞く"""
+    import librosa
+    hop = int(SR * step)
+    acc = {k: v for k, v in stems.items() if k != "vocals"}
+    n = min(len(v) for v in acc.values()) // hop
+    f = [2.0 * np.log10(np.sqrt((v[:n * hop].reshape(n, hop) ** 2).mean(1)) + 1e-3) for v in acc.values()]
+    mf = librosa.feature.mfcc(y=sum(v[:n * hop] for v in acc.values()), sr=SR, hop_length=hop, n_mfcc=13)[1:, :n]
+    F = np.vstack([np.array(f), 0.5 * mf / (mf.std(1, keepdims=True) + 1e-6)])
+
+    def change(x):
+        i, w = int(x / step), int(W / step)
+        a, b = F[:, max(0, i - w):i], F[:, i:i + w]
+        return float(np.linalg.norm(a.mean(1) - b.mean(1))) if a.shape[1] and b.shape[1] else 0.0
+    return change
 
 
 # ---------------------------------------------------------------- 3・4. 種類分けと名前
@@ -916,7 +934,25 @@ def estimate(stems, M, kres=None, th=0.4, gap=1.0):
         idx_ = np.flatnonzero(on)
         ons_ = [float(b_ * F_HOP) for a_, b_ in zip(idx_[:-1], idx_[1:]) if (b_ - a_) * F_HOP >= 0.15]
         pairs = [(k - 1, k) for k in range(1, len(res)) if res[k][2] == "Bメロ" and res[k - 1][2] == "Aメロ" and res[k - 1][3:] == res[k][3:]]
+        # 構成が変わる所では伴奏も変わる: 番の中の、休符（0.5 秒以上）の後の歌い出しのうち、伴奏の変わり方が 2 番手の ARR_RATIO 倍以上に飛び抜けて大きい所があり、
+        # それがどの番でも同じメロディの所なら、そこから B メロ（メロディの細かい区切り方に頼らないので、計算のわずかな違いで動かない）
+        # （2027-01-01: 新・荒野の炎の B メロは「鼓動が告げる」（0:53・2:14）からなのに、2 行目の 1:00・2:21（計算する機械によっては 0:56・2:16）から始まっていた。
+        #  伴奏の変わり方は 0:53 が 2.94（2 番手 1.20）、2:14 が 4.69（2 番手 1.06））
         if len(pairs) >= 2:
+            change = _arrange_change(stems)
+            jump = {}
+            for ka, kb in pairs:
+                c_ = sorted(((change(b_ * F_HOP), float(b_ * F_HOP)) for a_, b_ in zip(idx_[:-1], idx_[1:])
+                             if (b_ - a_) * F_HOP >= 0.5 and res[ka][0] + 6 < b_ * F_HOP < res[kb][1] - 6), reverse=True)   # A メロも B メロも 6 秒以上
+                rest_ = [v for v, x in c_[1:] if abs(x - c_[0][1]) > 1.5]
+                if rest_ and c_[0][0] >= ARR_RATIO * rest_[0]:
+                    jump[kb] = c_[0][1]
+            if len(jump) == len(pairs) and all(max(S[gi(x), gi(y + d)] for d in np.arange(-1.0, 1.01, 0.25)) >= 0.5
+                                               for x in jump.values() for y in jump.values() if x != y):
+                for ka, kb in pairs:
+                    res[ka][1] = res[kb][0] = jump[kb]
+                    novb_set.add(kb)
+        if len(pairs) >= 2 and not novb_set:
             def novel_at(x_, a_, back_):   # その番の前（6 秒以上前）に出てこないメロディ（A メロのフレーズの繰り返しではない）
                 pf = [j for j in range(len(grid)) if a_ <= grid[j] <= x_ - 6.0]
                 return (S[gi(x_), pf].max() if pf else 0.0) < 0.4
