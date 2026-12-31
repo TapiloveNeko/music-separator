@@ -1,16 +1,16 @@
 {
   "files": {
     "main.css": "/music-separator/static/css/main.eb7f2536.css",
-    "main.js": "/music-separator/static/js/main.033382ae.js",
-    "static/js/453.d7446e4a.chunk.js": "/music-separator/static/js/453.d7446e4a.chunk.js",
+    "main.js": "/music-separator/static/js/main.0f4ac4dc.js",
+    "static/js/253.24ccbc9f.chunk.js": "/music-separator/static/js/253.24ccbc9f.chunk.js",
     "static/media/musical-note.png": "/music-separator/static/media/musical-note.09cd3fe60200283e5113.png",
     "index.html": "/music-separator/index.html",
     "main.eb7f2536.css.map": "/music-separator/static/css/main.eb7f2536.css.map",
-    "main.033382ae.js.map": "/music-separator/static/js/main.033382ae.js.map",
-    "453.d7446e4a.chunk.js.map": "/music-separator/static/js/453.d7446e4a.chunk.js.map"
+    "main.0f4ac4dc.js.map": "/music-separator/static/js/main.0f4ac4dc.js.map",
+    "253.24ccbc9f.chunk.js.map": "/music-separator/static/js/253.24ccbc9f.chunk.js.map"
   },
   "entrypoints": [
     "static/css/main.eb7f2536.css",
-    "static/js/main.033382ae.js"
+    "static/js/main.0f4ac4dc.js"
   ]
 }
