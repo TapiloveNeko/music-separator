@@ -67,7 +67,20 @@ const AccidentalMark: React.FC<{ detail?: KeyDetail }> = ({ detail }) => {
   const unk = detail?.undetermined || [];
   if (!detail || (accs.length === 0 && mods.length === 0 && unk.length === 0)) return null;
   // 転調は「3:10からG MINORへ転調」だけを、出てきた順に 1 行ずつ出す（2026-12-25 ユーザー指定。セクション名は当てにならないので出さない）
-  const modLines = mods.map(m => `${mmssOf(m.start)}から${m.name}へ転調`);
+  // 転調が終わって元のキーで歌っている所も書く（2026-12-31 ユーザー「途中でA♭ MAJORに変わったなら、それも書け」）。
+  // 書くのは、転調の終わりから次の転調（最後なら曲の終わり）までの間に、歌のある区切りが 3 秒以上あるとき（曲生成アプリの index.html の modLines と同じ決まり）
+  const home = detail.key?.name;
+  const sung = (detail.sections || []).filter(s => !/イントロ|間奏|アウトロ/.test(s[2]));
+  const sortedMods = [...mods].sort((a, b) => a.start - b.start);
+  const modLines = sortedMods.flatMap((m, i) => {
+    const line = `${mmssOf(m.start)}から${m.name}へ転調`;
+    const to = i + 1 < sortedMods.length ? sortedMods[i + 1].start : Infinity;
+    const parts = sung.map(s => [Math.max(s[0], m.end), Math.min(s[1], to)]).filter(([a, b]) => b > a);
+    if (!home || home === m.name || parts.reduce((n, [a, b]) => n + b - a, 0) < 3) return [line];
+    // 戻った時刻は、戻ったあと最初に歌った所（keyjudge._mark_back。もう歌わなければ null）。back のない前の結果は、区切りの時刻のまま
+    const back = m.back !== undefined ? m.back : parts[0][0];
+    return back !== null && back < to ? [line, `${mmssOf(back)}から${home}へ転調`] : [line];
+  });
   const mmss = mmssOf;
   return (
     <span ref={wrapRef} className="relative inline-flex shrink-0 ml-2">

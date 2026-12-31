@@ -46,7 +46,9 @@ export interface KeyDetail {
   label: string; // 例: "G♭ MINOR + G MINOR + F, B♭"
   accidentals: Accidental[];
   // 転調（例: name "D MAJOR"、start 204。画面には「3:24から転調」と出す）
-  modulations?: { name: string; text?: string; start: number; end: number }[];
+  modulations?: { name: string; text?: string; start: number; end: number; back?: number | null }[]; // back: 転調が終わったあと、次に歌い始める時刻
+  key?: { name?: string }; // 曲全体のキー（例: "A♭ MAJOR"）
+  sections?: [number, number, string, number?][]; // 区切り（始まり、終わり、名前、何番目か）
   // 歌声と楽器を合わせた判定のキー（外れ音はこのキーと比べている）の音階の根音（0=C … 11=B。長調の主音）と、その転調
   combined?: { scale_root?: number; modulations?: { start: number; end: number; scale_root?: number }[] };
   scale_root?: number; // 曲全体のキーの音階の根音

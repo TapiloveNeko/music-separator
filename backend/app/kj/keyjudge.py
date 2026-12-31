@@ -2705,6 +2705,15 @@ def _phrase_starts(M, res):
         m.pop("after", None)
 
 
+def _mark_back(M, res):
+    """転調が終わったあと、次に歌い始める時刻を m["back"] に入れる（もう歌わなければ None）。「1:43から元のキーへ転調」の表記に使う。
+    転調の終わり（m["end"]）は前のキーの最後の音が終わる時刻なので、間奏をはさむと、元のキーで歌い始めるより早い
+    （2027-01-01: 荒野の炎の 2 番の Aメロは 1:43 からなのに、1 番のサビが終わる 1:37 と出ていた）"""
+    vn = stable_notes(M["vm"])
+    for m in res["modulations"]:
+        m["back"] = next((round(float(n[0]), 2) for n in vn if n[0] >= m["end"] - HOP), None)
+
+
 def _bars_key_as_shown(res):
     """バー・外れ音の図に使うキーの切り替わり（res["combined"]）を、画面に出すキー判定の切り替わりにそろえる。
     出てくる音階の組が同じで、切り替わる時刻だけが違う曲だけ（2026-12-24: GATE Ⅱ は 0:00〜0:19 を A♭ MAJOR としてバーを作っていて、
@@ -2749,6 +2758,7 @@ def use_vocal_only(M, res, secs, vm, err=None):
     res["key"], res["scale_root"], res["modulations"] = rv["key"], rv["scale_root"], rv["modulations"]
     _phrase_starts(Mv, res)
     _bars_key_as_shown(res)
+    _mark_back(Mv, res)
     res["label"] = label(res)
     res["undetermined"] = undetermined_regions(Mv)   # 歌声の音が 1 つの音階にまとまらない所
 
