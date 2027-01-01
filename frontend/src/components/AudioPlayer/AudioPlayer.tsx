@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useAudio, GUIDE_LEAD } from '../../contexts/AudioContext';
 import { toFlatKey } from '../../utils/musicKey';
+import { joinPlaces } from '../../utils/accidentals';
 import { KeyDetail } from '../../types';
 import RangeBars, { guideNotes } from './RangeBars';
 
@@ -62,7 +63,7 @@ const AccidentalMark: React.FC<{ detail?: KeyDetail }> = ({ detail }) => {
     loadPhrases(setPhraseWaiting).then(err => { setPhraseLoading(false); setPhraseWaiting(false); if (err) setPhraseLoadError(err); });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [needPhrases]);
-  const accs = detail?.accidentals || [];
+  const accs = joinPlaces(detail?.accidentals || []);
   const mods = detail?.modulations || [];
   const unk = detail?.undetermined || [];
   if (!detail || (accs.length === 0 && mods.length === 0 && unk.length === 0)) return null;
